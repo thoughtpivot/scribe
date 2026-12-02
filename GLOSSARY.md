@@ -11,3 +11,7 @@
 **Automatic path.** The step that runs on a component's first write in each process and builds its declared indexes.
 
 **Migration.** A `*.migration.ts`, `.js` or `.mjs` file with an `up(db)` function. The runner applies each filename once and records it in `scribe_migrations`.
+
+**Reference.** A record id held in an array under `data` in another component's record. The key that holds the array is the reference path. It defaults to the plural of the referenced component's name. A single parent id read with `parents` or `children` is not a reference.
+
+**Reference lookup.** A read that returns the records of one component whose reference path contains a given record's id.
