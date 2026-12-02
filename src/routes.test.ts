@@ -15,6 +15,9 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { after, before, describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
+import pgPromise from "pg-promise"
+
+import { collectIndexSpecs, jsonPath } from "./indexes.js"
 
 process.env.SCRIBE_APP_DB_HOST ??= "127.0.0.1"
 process.env.SCRIBE_APP_DB_PORT ??= "5432"
@@ -378,8 +381,19 @@ describe(`Scribe routes (${transport})`, { concurrency: false }, () => {
                 additionalProperties: false,
                 required: ["data", "nickname"],
                 properties: {
-                    data: { type: "object" },
-                    nickname: { type: "string" }
+                    data: {
+                        type: "object",
+                        properties: {
+                            owner: {
+                                type: "object",
+                                "x-scribe-index": "btree",
+                                properties: { name: { type: "string", "x-scribe-index": "btree" } }
+                            },
+                            tags: { type: "array", "x-scribe-index": "gin" },
+                            note: { type: "string", "x-scribe-index": "hash" }
+                        }
+                    },
+                    nickname: { type: "string", "x-scribe-index": "btree" }
                 }
             })
             writeSchema(appHome, "components/Widget/Part/Part.schema.json", {
@@ -414,6 +428,7 @@ describe(`Scribe routes (${transport})`, { concurrency: false }, () => {
             argv.schemaBaseUrl = `http://127.0.0.1:${port}`
             argv.requireSchema = false
             await boot()
+            await call("DELETE", "/Widget")
         })
 
         after(async () => {
@@ -452,6 +467,35 @@ describe(`Scribe routes (${transport})`, { concurrency: false }, () => {
             assert.deepStrictEqual(hits, [])
         })
 
+        it("builds exactly the valid declared indexes on the first write", async () => {
+            assert.deepStrictEqual(await widgetIndexes(), [
+                "widget_data_owner_name_btree_idx",
+                "widget_data_tags_gin_idx",
+                "widget_nickname_btree_idx"
+            ])
+        })
+
+        it("serves filter and filter2 contains from the declared indexes", async () => {
+            const data = { owner: { name: "Ada" }, tags: ["x"] }
+            const written = await call("POST", "/Widget", { data, nickname: "Bo" })
+
+            assert.equal(written.status, 200)
+
+            const byName = await call("GET", "/Widget/all?filter[data.owner.name][0]=Ada")
+            const byTag = await call("GET", "/Widget/all?filter2[data.tags][0]=contains&filter2[data.tags][1][0]=x")
+
+            assert.equal((byName.json as unknown[]).length, 1)
+            assert.equal((byTag.json as unknown[]).length, 1)
+
+            const nameOwner = `data${jsonPath(["owner", "name"], true)}`
+            const tags = `data${jsonPath(["tags"], false)}`
+
+            const [namePlan, tagPlan] = await plans([`${nameOwner} IN ('Ada')`, `${tags} @> '["x"]'`])
+
+            assert.match(namePlan, /widget_data_owner_name_btree_idx/)
+            assert.match(tagPlan, /widget_data_tags_gin_idx/)
+        })
+
         it("uses a discovered subcomponent schema", async () => {
             const rejected = await call("POST", "/Widget/Part", { data: { a: 1 } })
 
@@ -479,8 +523,103 @@ describe(`Scribe routes (${transport})`, { concurrency: false }, () => {
             assert.equal(hits.length, 1)
             assert.match(hits[0], /\/Hidden\/schema$/)
         })
+
+        it("builds a newly declared index after a reboot and keeps the one no longer declared", async () => {
+            writeSchema(appHome, "components/Widget/Widget.schema.json", {
+                type: "object",
+                additionalProperties: false,
+                required: ["data", "nickname"],
+                properties: {
+                    data: {
+                        type: "object",
+                        properties: { code: { type: "string", "x-scribe-index": "btree" } }
+                    },
+                    nickname: { type: "string" }
+                }
+            })
+            await boot()
+
+            const res = await call("POST", "/Widget", { data: { code: "A1" }, nickname: "Cy" })
+
+            assert.equal(res.status, 200)
+            assert.deepStrictEqual(await widgetIndexes(), [
+                "widget_data_code_btree_idx",
+                "widget_data_owner_name_btree_idx",
+                "widget_data_tags_gin_idx",
+                "widget_nickname_btree_idx"
+            ])
+        })
     })
 })
+
+describe("declared index specs", () => {
+    it("skips a name over 63 bytes and warns", () => {
+        const warnings: string[] = []
+        const schema = { properties: { data: { type: "object", properties: { [`${"a".repeat(60)}`]: { "x-scribe-index": "gin" } } } } }
+
+        assert.deepStrictEqual(
+            collectIndexSpecs("widget", schema, (m) => warnings.push(m)),
+            []
+        )
+        assert.equal(warnings.length, 1)
+        assert.match(warnings[0], /widget data\.a+/)
+    })
+
+    it("keeps one index when two flags sanitise to the same name and warns", () => {
+        const warnings: string[] = []
+        const schema = { properties: { "a-b": { type: "string", "x-scribe-index": "btree" }, a_b: { type: "string", "x-scribe-index": "btree" } } }
+        const specs = collectIndexSpecs("widget", schema, (m) => warnings.push(m))
+
+        assert.deepStrictEqual(
+            specs.map((spec) => spec.name),
+            ["widget_a_b_btree_idx"]
+        )
+        assert.equal(warnings.length, 1)
+        assert.match(warnings[0], /widget a_b/)
+    })
+})
+
+/**
+ * Names of the declared indexes on the Widget table, read through `POST /sql`.
+ */
+async function widgetIndexes(): Promise<string[]> {
+    const res = await call("POST", "/sql", {
+        query: "SELECT indexname FROM pg_indexes WHERE tablename = 'widget' AND indexname LIKE '%\\_idx' ORDER BY indexname"
+    })
+
+    return (res.json as Array<{ indexname: string }>).map((x) => x.indexname)
+}
+
+/**
+ * Query plans for Widget `WHERE` clauses with sequential scans off, because the fixture table is too small for the planner to pick an index.
+ *
+ * @param wheres
+ */
+async function plans(wheres: string[]): Promise<string[]> {
+    const db = pgPromise({ noWarnings: true })({
+        host: process.env.SCRIBE_APP_DB_HOST,
+        port: Number(process.env.SCRIBE_APP_DB_PORT),
+        user: process.env.SCRIBE_APP_DB_USER,
+        password: process.env.SCRIBE_APP_DB_PASS,
+        database: process.env.SCRIBE_APP_DB_NAME
+    })
+
+    try {
+        return await db.tx(async (t) => {
+            await t.none("SET LOCAL enable_seqscan = off")
+            const out: string[] = []
+
+            for (const where of wheres) {
+                const rows = await t.any<Record<string, string>>(`EXPLAIN SELECT * FROM widget WHERE ${where}`)
+                out.push(rows.map((r) => r["QUERY PLAN"]).join("\n"))
+            }
+
+            return out
+        })
+    } finally {
+        await db.$pool.end()
+    }
+}
 
 /**
  * @param root
