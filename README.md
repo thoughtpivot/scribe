@@ -368,6 +368,18 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS widget_data_tags_gin_idx ON widget USING
 
 Scribe finds the index under that name and skips it. A failed concurrent build leaves an invalid index behind. Drop it before you retry.
 
+### History index
+
+Every history table has one row per record, and Scribe finds that row by `foreignKey` when it reads a record's history, updates or deletes a record, and serves a `timeMachine` read. Postgres doesn't index that side of a foreign key. Scribe builds a plain B-tree on `foreignKey` in every history table, with no flag, on the component's first write in each process. It is not unique, so the build can't fail on a record that has two history rows.
+
+The name is `<table>_history_foreignkey_idx`, lower-cased. For example `widget_history_foreignkey_idx`. The 5 second limit counts per table, so a timeout on the history table doesn't stop the declared indexes on the component table, and the other way round.
+
+Upgrading an existing install builds the index on the first write after the restart. On a large history table that build can pass 5 seconds, and the first write in each worker waits that long after every restart until someone builds the index by hand. Build it before you upgrade, without blocking writes:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS widget_history_foreignkey_idx ON widget_history USING btree (foreignKey);
+```
+
 ## Features
 
 -   **Schema Validation**: Automatic validation of data against JSON schemas
