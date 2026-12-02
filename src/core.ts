@@ -217,6 +217,27 @@ export function rejectSqlBody(body: any): CoreResponse | undefined {
 }
 
 /**
+ * Select the records of `table` whose `data` holds `id` in the array at `path`.
+ * The id matches as a string, and also as a number when it is all digits. A scalar or an object at the path matches nothing.
+ * The `WHERE` side is the expression a nested `gin` flag on the path indexes.
+ *
+ * @param table referencing component table
+ * @param path dotted reference path below `data`
+ * @param id id of the referenced record
+ */
+export function referenceLookupQuery(table: string, path: string, id: string): string {
+    const column = `data${jsonPath(path.split("."), false)}`
+    const forms = [JSON.stringify([id])]
+
+    // BigInt drops leading zeros, because the number 05 is not valid JSON.
+    if (/^\d+$/.test(id)) forms.push(`[${BigInt(id)}]`)
+
+    const contains = forms.map((form) => pgPromise.as.format("$1:raw @> $2::jsonb", [column, form]))
+
+    return `SELECT * FROM ${table} WHERE ${contains.join(" OR ")} ORDER BY id`
+}
+
+/**
  * @param schemaOverride
  */
 export async function createCore(schemaOverride: any = undefined): Promise<ScribeCore> {
@@ -802,14 +823,8 @@ export class ScribeCore {
 
         const referenceComponent = query.referenceComponent ? query.referenceComponent : body.referenceComponent
         const referencePath = query.referencePath ? query.referencePath : body.referencePath
-        const pluralComponent = pluralize(component)
         const referenceQuery = referenceComponent
-            ? `
-                SELECT *
-                FROM ${referenceComponent} a, jsonb_array_elements(a.data->'${referencePath ?? pluralComponent}') b
-                WHERE b = '${id}'::jsonb
-        
-            `
+            ? referenceLookupQuery(referenceComponent, String(referencePath ?? pluralize(component)), id)
             : undefined
 
         if (childQuery && parentQuery) {

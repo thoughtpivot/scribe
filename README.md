@@ -331,8 +331,9 @@ Scribe builds the declared indexes on the component's first write in each proces
 | `btree`             | nested, `data.owner.name` | `(data->'owner'->>'name')`                      | `filter` on `data.owner.name`              |
 | `gin`               | nested, `data.tags`      | `(data->'tags')` with `jsonb_path_ops`           | `filter2` `contains` on `data.tags`        |
 | `gin`               | top-level `jsonb` column | the column with `jsonb_path_ops`                 | `@>` queries sent through `POST /sql`      |
+| `gin`               | nested, `data.users`     | `(data->'users')` with `jsonb_path_ops`          | [reference lookups](#reference-lookups)    |
 
-The index expressions are the ones `filter` and `filter2` generate, so existing requests use the indexes with no client change.
+The index expressions are the ones `filter`, `filter2` and reference lookups generate, so existing requests use the indexes with no client change.
 
 Flags count on top-level properties and on properties reached through a chain of `properties`. Flags under `items`, `$ref`, `oneOf`, `anyOf`, `allOf` and `definitions` are ignored without a warning. `filter2` `is one of` on a nested path compares `jsonb` with `IN`, which neither index kind serves.
 
@@ -844,6 +845,41 @@ const getChildRecords = async (id: string) => {
     return response.data
 }
 ```
+
+### Reference lookups
+
+A reference is a record id held in an array under `data` in another component's record. A reference lookup returns the records of one component that hold a given record's id. Read the referenced record with `referenceComponent`, and optionally `referencePath`:
+
+```typescript
+// Which Team records list user 5 in data.users?
+const getTeamsOfUser = async (id: string) => {
+    const response = await scribeClient.get(`/user/${id}`, {
+        params: {
+            referenceComponent: "Team"
+        }
+    })
+    return response.data
+}
+```
+
+-   `referenceComponent` is the component whose records hold the references.
+-   `referencePath` is the key that holds the array, below `data`. A dotted path such as `meta.notes` reads `data.meta.notes`. It defaults to the plural of the looked-up component's name, so `/user/5` reads `data.users`.
+-   The id matches as a string, and also as a number when it is all digits. A record that stores `5` and one that stores `"5"` both match.
+-   A record where the path holds a scalar or an object doesn't match. It doesn't fail the request.
+-   Each matching record comes back once, with only its own columns, ordered by `id`.
+-   `referenceComponent` can't be combined with `parents` or `children`. Scribe answers 400.
+
+Without an index the lookup scans the whole component table. Flag the reference path in the referencing component's schema with `"x-scribe-index": "gin"` (see [Indexes](#indexes)) and the lookup uses the index. For a `Team` whose `data.users` holds user ids, the index is `team_data_users_gin_idx`. A top-level `gin` on `data` doesn't serve this lookup, because the expressions differ.
+
+Upgrading from an earlier version changes these responses:
+
+-   A record that lists the same id twice is returned once. It used to come back once per match.
+-   The extra `value` column is gone.
+-   Rows are ordered by `id`.
+-   A scalar or an object at the reference path no longer returns a 500.
+-   Ids stored as strings now match, and a non-numeric id no longer returns a 500.
+
+Check your clients before you upgrade, especially any that read `value` or rely on a record repeating.
 
 ### SQL Queries
 
