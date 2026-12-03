@@ -7,7 +7,7 @@ import { STATUS_CODES } from "node:http"
 
 import qs from "qs"
 
-import { argv, createCore, rejectSqlBody, tryCreateDb, type CoreResponse, type ScribeCore } from "../core.js"
+import { argv, componentCommand, createCore, rejectSqlBody, tryCreateDb, type CoreResponse, type ScribeCore } from "../core.js"
 
 const HTML = "text/html; charset=utf-8"
 const TEXT = "text/plain; charset=utf-8"
@@ -283,6 +283,10 @@ export async function openScribe(schemaOverride: any = undefined, listen: { port
 }
 
 if (import.meta.main) {
-    await tryCreateDb()
-    await openScribe()
+    if (argv._[0] === "component") {
+        process.exitCode = await componentCommand(argv._.map(String))
+    } else {
+        await tryCreateDb()
+        await openScribe()
+    }
 }
