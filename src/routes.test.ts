@@ -265,6 +265,17 @@ describe(`Scribe routes (${transport})`, { concurrency: false }, () => {
         assert.deepStrictEqual(res.json, row(original.data))
     })
 
+    it("indexes history foreignKey on the first write", async () => {
+        const res = await call("POST", "/sql", {
+            query: "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'testcomponent_history' AND indexname = 'testcomponent_history_foreignkey_idx'"
+        })
+        const rows = res.json as Array<{ indexname: string; indexdef: string }>
+
+        assert.equal(rows.length, 1)
+        assert.match(rows[0].indexdef, /USING btree \(foreignkey\)/)
+        assert.doesNotMatch(rows[0].indexdef, /UNIQUE/)
+    })
+
     it("GET all entries", async () => {
         const res = await call("GET", "/testComponent/all")
         assert.deepStrictEqual(res.json, row(original.data))
