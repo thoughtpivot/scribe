@@ -302,6 +302,72 @@ Every component in Scribe automatically includes these base fields:
 -   `created_by`: ID of the user who created the record
 -   `modified_by`: ID of the user who last modified the record
 
+## Indexes
+
+`filter` and `filter2` read columns and JSON paths inside `data`. Without an index, every filtered read scans the whole component table. Mark a property in the component schema with `"x-scribe-index"`, set to `"gin"` or `"btree"`, and Scribe builds the index for you:
+
+```json
+{
+    "properties": {
+        "nickname": { "type": "string", "x-scribe-index": "btree" },
+        "data": {
+            "type": "object",
+            "properties": {
+                "owner": { "type": "object", "properties": { "name": { "type": "string", "x-scribe-index": "btree" } } },
+                "tags": { "type": "array", "x-scribe-index": "gin" }
+            }
+        }
+    }
+}
+```
+
+Scribe builds the declared indexes on the component's first write in each process, right after it adds missing columns. A schema from a file, from the schema server, or the default schema all work the same. `scribe` and `scribe-bun` build the same indexes. A flag you add later is built on the first write after the process loads the new schema. A component you drop through Scribe and recreate gets its indexes again without a restart.
+
+### What each flag builds
+
+| Flag                | Where                    | Index                                            | Serves                                     |
+| ------------------- | ------------------------ | ------------------------------------------------ | ------------------------------------------ |
+| `btree`             | top-level property       | the column                                       | `filter` on the column                     |
+| `btree`             | nested, `data.owner.name` | `(data->'owner'->>'name')`                      | `filter` on `data.owner.name`              |
+| `gin`               | nested, `data.tags`      | `(data->'tags')` with `jsonb_path_ops`           | `filter2` `contains` on `data.tags`        |
+| `gin`               | top-level `jsonb` column | the column with `jsonb_path_ops`                 | `@>` queries sent through `POST /sql`      |
+
+The index expressions are the ones `filter` and `filter2` generate, so existing requests use the indexes with no client change.
+
+Flags count on top-level properties and on properties reached through a chain of `properties`. Flags under `items`, `$ref`, `oneOf`, `anyOf`, `allOf` and `definitions` are ignored without a warning. `filter2` `is one of` on a nested path compares `jsonb` with `IN`, which neither index kind serves.
+
+Scribe logs a warning and skips a flag when the value is not `gin` or `btree`, or when `btree` sits on a property of type `object` or `array`. The warning names the component table and the dotted property path. A `gin` on a top-level column that is not `jsonb` is rejected by Postgres, and that counts as a failed build.
+
+Top-level string columns store JSON-quoted values, `"Ada"` with the quotes. A `btree` on such a column indexes the quoted form.
+
+A top-level `gin` mostly helps raw SQL. `filter2` `contains` on the bare column only matches when the column holds an array.
+
+### Index names
+
+The name is `<table>_<path joined by _>_<method>_idx`, lower-cased, with every character outside `a-z`, `0-9` and `_` replaced by `_`. For example `widget_data_tags_gin_idx` and `widget_nickname_btree_idx`. Look them up in `pg_indexes`.
+
+Scribe warns and skips an index whose name is over 63 bytes, because Postgres would cut it short. When two flags land on one name, the second one warns and is skipped. The method is part of the name, so changing a flag from `gin` to `btree` builds a second index and leaves the first.
+
+### Limits
+
+-   A write never fails because of an index. If a build fails, Scribe logs a warning that names the index and the write goes on.
+-   Each build runs in its own transaction with a 5 second `statement_timeout`. On a timeout Scribe logs a warning and skips the remaining indexes on that table until the process restarts, so writes don't pay 5 seconds again.
+-   Scribe never drops an index. An index the schema no longer declares stays, with no warning. Drop it yourself with `DROP INDEX`.
+-   A `btree` rejects a write once one entry passes about 2.7 kB. Don't flag long text columns.
+-   Two workers that build the same index at the same moment can log one harmless "already exists" warning.
+-   A table dropped outside Scribe's drop route keeps a stale record in the process. Its indexes come back after a restart.
+
+### Large tables
+
+A build on a big table can pass the 5 second limit and Scribe will skip it. Build it without blocking writes instead, with the name Scribe generates, through `psql` or as one statement per `POST /sql` request:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS widget_data_owner_name_btree_idx ON widget USING btree ((data->'owner'->>'name'));
+CREATE INDEX CONCURRENTLY IF NOT EXISTS widget_data_tags_gin_idx ON widget USING gin ((data->'tags') jsonb_path_ops);
+```
+
+Scribe finds the index under that name and skips it. A failed concurrent build leaves an invalid index behind. Drop it before you retry.
+
 ## Features
 
 -   **Schema Validation**: Automatic validation of data against JSON schemas

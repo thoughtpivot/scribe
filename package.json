@@ -16,6 +16,7 @@
         "src/bun",
         "src/core.ts",
         "src/errors.ts",
+        "src/indexes.ts",
         "src/schema-discovery.ts",
         "src/migrations.ts",
         "src/default.table.schema.json",

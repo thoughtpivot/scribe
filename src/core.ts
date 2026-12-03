@@ -14,6 +14,7 @@ import yargs from "yargs"
 import { hideBin } from "yargs/helpers"
 
 import { getErrorMessage, isPgPromiseError } from "./errors.js"
+import { collectIndexSpecs, IndexableSchema, jsonPath } from "./indexes.js"
 import { appliedMigrationFilenames, ensureMigrationsTable, runMigrations } from "./migrations.js"
 import { configuredExcludePaths, discoverComponentSchemas, resolveAppHome } from "./schema-discovery.js"
 
@@ -233,6 +234,8 @@ export class ScribeCore {
     private defaultSchema: object
     private discoveredSchemas: Map<string, object>
     private discoveredValidators: Map<string, ComponentSchema>
+    private indexMemo = new Map<string, string>()
+    private indexTimedOut = new Set<string>()
     private redisError = false
     private redisStartup: Promise<void> = Promise.resolve()
     private schemaCache: RedisClientType
@@ -593,6 +596,7 @@ export class ScribeCore {
             await this.db.query(createQuery)
             await this.db.query(createHistoryQuery)
             await this.db.query(ensureAllColumnsExistQuery)
+            await this.ensureDeclaredIndexes(component, schema)
             const result = await this.db.query(insertQuery, queryData.dataArray)
             const resultString = JSON.stringify(result[0])
             const dmp = new diff_match_patch()
@@ -628,9 +632,8 @@ export class ScribeCore {
                             return
                         }
 
-                        const keyParts = filterKey.split(".")
-                        let columnIdentifier = keyParts.shift()
-                        for (let i = 0; i < keyParts.length; i++) columnIdentifier += `->${pgPromise.as.text(keyParts[i])}`
+                        const [column, ...keys] = filterKey.split(".")
+                        const columnIdentifier = column + jsonPath(keys, false)
 
                         let filterValue
                         try {
@@ -675,18 +678,12 @@ export class ScribeCore {
                 const filters: string[] = []
                 if (rawFilter) {
                     for (const key of Object.keys(rawFilter)) {
-                        const keyParts = key.split(".")
+                        const [column, ...keys] = key.split(".")
                         let filterArray: Array<any>
                         if (rawFilter[key] instanceof Array) filterArray = rawFilter[key] as Array<any>
                         else filterArray = [rawFilter[key]]
 
-                        let filterString = keyParts.shift()
-                        filterString = pgPromise.as.value(filterString)
-
-                        for (let i = 0; i < keyParts.length; i++) {
-                            const arrow = i === keyParts.length - 1 ? "->>" : "->"
-                            filterString += `${arrow}${pgPromise.as.text(keyParts[i])}`
-                        }
+                        const filterString = pgPromise.as.value(column) + jsonPath(keys, true)
 
                         // if filter is an empty array the query will return nothing
                         // short circuiting and returning empty array premetively
@@ -919,6 +916,7 @@ export class ScribeCore {
 
             const oldHistory = await this.getSingleHistoryRaw(component, id)
             await this.db.query(ensureAllColumnsExistQuery)
+            await this.ensureDeclaredIndexes(component, schema)
             const result = await this.db.query(updateQuery, queryData.dataArray)
             const dmp = new diff_match_patch()
             const diff = dmp.patch_make(JSON.stringify(result[0]), JSON.stringify(oldVersion[0]))
@@ -970,11 +968,53 @@ export class ScribeCore {
         const deleteAllQuery = `DROP TABLE IF EXISTS ${component}, ${component}_history`
         try {
             const response = await this.db.query(deleteAllQuery)
+            this.indexMemo.delete(component.toLowerCase())
             return response
         } catch (err) {
             console.error(err)
             reply.status(500)
             return "Failed to drop table"
+        }
+    }
+
+    /**
+     * Build the indexes a component schema declares with `x-scribe-index`.
+     * Runs once per process and component until the declared set changes. Never throws and never drops an index.
+     *
+     * @param component component table
+     * @param schema component schema
+     */
+    private async ensureDeclaredIndexes(component: string, schema: object): Promise<void> {
+        const warnings: string[] = []
+        const specs = collectIndexSpecs(component, schema as IndexableSchema, (message) => warnings.push(message))
+        // Warnings go in the signature so a bad flag logs once, not on every write.
+        const signature = [...warnings, ...specs.map((spec) => spec.statement)].join("\n")
+        const key = component.toLowerCase()
+
+        if (this.indexMemo.get(key) === signature) return
+
+        // Written before the builds start so concurrent writes do not start a second round.
+        this.indexMemo.set(key, signature)
+        warnings.forEach((message) => console.warn(message))
+
+        for (const spec of specs) {
+            if (this.indexTimedOut.has(key)) return
+
+            try {
+                await this.db.tx(async (t) => {
+                    await t.none("SET LOCAL statement_timeout = 5000")
+                    await t.none(spec.statement)
+                })
+            } catch (err) {
+                if (isPgPromiseError(err) && err.code === "57014") {
+                    this.indexTimedOut.add(key)
+                    console.warn(
+                        `Scribe: building index ${spec.name} took over 5 seconds and was cancelled. Skipping the remaining indexes on ${component} until restart. See the Indexes section of the README to build it without blocking writes.`
+                    )
+                } else {
+                    console.warn(`Scribe: failed to build index ${spec.name}: ${getErrorMessage(err)}`)
+                }
+            }
         }
     }
 
