@@ -238,6 +238,98 @@ export function referenceLookupQuery(table: string, path: string, id: string): s
 }
 
 /**
+ * The column a top-level schema property gets, or `undefined` for a type with no column.
+ *
+ * @param key property name
+ * @param property property schema
+ */
+export function columnDefinition(key: string, property: { type?: unknown; format?: unknown }): string | undefined {
+    switch (property.type) {
+        case "integer":
+            return `${key} integer`
+
+        case "string":
+            return property.format === "date-time" ? `${key} timestamptz` : `${key} text`
+
+        case "object":
+            return `${key} jsonb`
+
+        case "number":
+            return `${key} float8`
+
+        default:
+            return undefined
+    }
+}
+
+/**
+ * The statements that create a component table and its history table and add missing columns.
+ *
+ * @param component component table
+ * @param columns column definitions from `columnDefinition`
+ */
+function tableStatements(component: string, columns: string[]): { table: string; history: string; columns: string } {
+    return {
+        table: `CREATE TABLE IF NOT EXISTS ${component}(id serial PRIMARY KEY, ${columns.join(",")})`,
+        history: `CREATE TABLE IF NOT EXISTS ${component}_history(id serial PRIMARY KEY, foreignKey integer REFERENCES ${component} (id) ON DELETE CASCADE, patches json)`,
+        columns: `ALTER TABLE ${component} ADD COLUMN IF NOT EXISTS ${columns.join(", ADD COLUMN IF NOT EXISTS ")}`
+    }
+}
+
+/**
+ * Read `indisvalid` for the named indexes in the current schema. A name with no index is missing from the map.
+ *
+ * @param db connection to read with
+ * @param names index names
+ */
+async function indexValidity(db: pgPromise.IBaseProtocol<Record<string, never>>, names: string[]): Promise<Map<string, boolean>> {
+    const rows = await db.any<{ name: string; valid: boolean }>(
+        `SELECT c.relname AS name, i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema()) AND c.relname IN ($1:csv)`,
+        [names]
+    )
+
+    return new Map(rows.map((row) => [row.name, row.valid]))
+}
+
+/**
+ * Drop the named index only when the catalog says it is invalid.
+ *
+ * @param db connection outside a transaction
+ * @param name index name
+ */
+async function dropInvalidIndex(db: pgPromise.IBaseProtocol<Record<string, never>>, name: string): Promise<void> {
+    if ((await indexValidity(db, [name])).get(name) !== false) return
+
+    await db.none(`DROP INDEX CONCURRENTLY IF EXISTS ${name}`)
+    console.warn(`Scribe: dropped invalid index ${name}`)
+}
+
+const COMPONENT_NAME = /^[A-Za-z0-9_]+(\/[A-Za-z0-9_]+)?$/
+const COMMAND_USAGE = "Usage: component <Component> schema apply"
+
+/**
+ * Run `component <Component> schema apply` for either binary.
+ *
+ * @param words positional command line words, starting with `component`
+ * @returns process exit code
+ */
+export async function componentCommand(words: string[]): Promise<number> {
+    if (words.length !== 4 || words[2] !== "schema" || words[3] !== "apply") {
+        console.error(COMMAND_USAGE)
+        return 1
+    }
+
+    const core = await createCore()
+
+    try {
+        return (await core.schemaApply(words[1])) ? 0 : 1
+    } finally {
+        await core.close()
+    }
+}
+
+/**
  * @param schemaOverride
  */
 export async function createCore(schemaOverride: any = undefined): Promise<ScribeCore> {
@@ -554,30 +646,9 @@ export class ScribeCore {
                 queryData.sqlColumnIndexes.push(`$${index - ignoredKeyCount + 1}`)
                 // TODO sanitize data input
                 queryData.dataArray.push(JSON.stringify(data[key]))
-                const property = schema.properties[key]
+                const column = columnDefinition(key, schema.properties[key])
 
-                switch (property.type) {
-                    case "integer":
-                        queryData.sqlColumnSchemas.push(`${key} integer`)
-                        break
-
-                    case "string":
-                        if (property.format === "date-time") queryData.sqlColumnSchemas.push(`${key} timestamptz`)
-                        else queryData.sqlColumnSchemas.push(`${key} text`)
-
-                        break
-
-                    case "object":
-                        queryData.sqlColumnSchemas.push(`${key} jsonb`)
-                        break
-
-                    case "number":
-                        queryData.sqlColumnSchemas.push(`${key} float8`)
-                        break
-
-                    default:
-                        break
-                }
+                if (column) queryData.sqlColumnSchemas.push(column)
             } else {
                 ignoredKeyCount++
             }
@@ -598,14 +669,7 @@ export class ScribeCore {
     public async createSingle(component: string, data: JSON, schema: object): Promise<any> {
         // make table and record for info sent
         const queryData = this.formatQueryData(data, schema)
-
-        const createQuery = `CREATE TABLE IF NOT EXISTS ${component}(id serial PRIMARY KEY, ${queryData.sqlColumnSchemas.join(",")})`
-
-        const createHistoryQuery = `CREATE TABLE IF NOT EXISTS ${component}_history(id serial PRIMARY KEY, foreignKey integer REFERENCES ${component} (id) ON DELETE CASCADE, patches json)`
-
-        const ensureAllColumnsExistQuery = `ALTER TABLE ${component} ADD COLUMN IF NOT EXISTS ${queryData.sqlColumnSchemas.join(
-            ", ADD COLUMN IF NOT EXISTS "
-        )}`
+        const statements = tableStatements(component, queryData.sqlColumnSchemas)
 
         const insertQuery = `INSERT INTO ${component}(${queryData.sqlColumnNames.join(",")}) values(${queryData.sqlColumnIndexes.join(
             ","
@@ -614,9 +678,9 @@ export class ScribeCore {
         const insertHistoryQuery = `INSERT INTO ${component}_history(foreignKey, patches) values($1, CAST ($2 AS JSON)) RETURNING *`
         // TODO do individual try catches so we can roll back the parts that did succeed if needed and so we can res.send error messages
         try {
-            await this.db.query(createQuery)
-            await this.db.query(createHistoryQuery)
-            await this.db.query(ensureAllColumnsExistQuery)
+            await this.db.query(statements.table)
+            await this.db.query(statements.history)
+            await this.db.query(statements.columns)
             await this.ensureIndexes(component, schema)
             const result = await this.db.query(insertQuery, queryData.dataArray)
             const resultString = JSON.stringify(result[0])
@@ -917,9 +981,7 @@ export class ScribeCore {
         )}) WHERE id = ${id} RETURNING *`
 
         const updateHistoryQuery = `UPDATE ${component}_history SET patches = $1 WHERE foreignKey = ${id} RETURNING *`
-        const ensureAllColumnsExistQuery = `ALTER TABLE ${component} ADD COLUMN IF NOT EXISTS ${queryData.sqlColumnSchemas.join(
-            ", ADD COLUMN IF NOT EXISTS "
-        )}`
+        const ensureAllColumnsExistQuery = tableStatements(component, queryData.sqlColumnSchemas).columns
 
         const insertHistoryQuery = `INSERT INTO ${component}_history(foreignKey, patches) values($1, CAST ($2 AS JSON)) RETURNING *`
         try {
@@ -1034,6 +1096,123 @@ export class ScribeCore {
                 }
             }
         }
+    }
+
+    /**
+     * Create what a component's schema asks for without waiting for a write: the tables, missing columns, the declared indexes and the history index.
+     * Indexes are built one at a time with `CREATE INDEX CONCURRENTLY` and no statement timeout.
+     * The only index this drops is an invalid one under a name it is building. Tables, columns and valid indexes are never changed or dropped.
+     *
+     * @param component `Widget` or `Widget/Part`
+     * @returns whether every wanted index exists and is valid at the end
+     */
+    public async schemaApply(component: string): Promise<boolean> {
+        if (!COMPONENT_NAME.test(component)) {
+            console.error(`Scribe: ${JSON.stringify(component)} is not a component name. Use Name or Name/Name with letters, digits and _.`)
+            return false
+        }
+
+        const componentSchema = await this.getComponentSchema(component)
+
+        if (typeof componentSchema === "string") {
+            console.error(`Scribe: schema lookup for ${component} failed: ${componentSchema}`)
+            return false
+        }
+
+        const table = component.replace("/", "_")
+        const schema = componentSchema.schema === this.defaultSchema ? undefined : (componentSchema.schema as IndexableSchema)
+        const lockKey = `scribe schema apply ${table.toLowerCase()}`
+
+        try {
+            // A session lock, so the whole run stays on this one connection and outside a transaction.
+            return await this.db.task(async (t) => {
+                const { locked } = await t.one("SELECT pg_try_advisory_lock(hashtext($1)) AS locked", [lockKey])
+
+                if (!locked) {
+                    console.error(`Scribe: another schema apply run for ${component} is in progress`)
+                    return false
+                }
+
+                try {
+                    await t.none("SET statement_timeout = 0")
+                    return await this.applySchemaOn(t, component, table, schema)
+                } finally {
+                    await t.none("RESET statement_timeout")
+                    await t.one("SELECT pg_advisory_unlock(hashtext($1))", [lockKey])
+                }
+            })
+        } catch (err) {
+            console.error(`Scribe: schema apply for ${component} failed: ${getErrorMessage(err)}`)
+            return false
+        }
+    }
+
+    private async applySchemaOn(
+        t: pgPromise.ITask<Record<string, never>>,
+        component: string,
+        table: string,
+        schema?: IndexableSchema
+    ): Promise<boolean> {
+        const lower = table.toLowerCase()
+
+        if (schema) {
+            const columns = Object.entries(schema.properties ?? {})
+                .filter(([key]) => key !== "id")
+                .map(([key, property]) => columnDefinition(key, property))
+                .filter((column): column is string => column !== undefined)
+
+            const statements = tableStatements(table, columns)
+
+            await t.none(statements.table)
+            console.log(`Scribe: table ${lower} is in place`)
+            await t.none(statements.history)
+            console.log(`Scribe: table ${lower}_history is in place`)
+
+            if (columns.length > 0) {
+                await t.none(statements.columns)
+                console.log(`Scribe: columns on ${lower} are in place`)
+            }
+        } else {
+            const { found } = await t.one("SELECT to_regclass($1) IS NOT NULL AS found", [table])
+
+            if (!found) {
+                console.error(`Scribe: no schema found for ${component} and no table ${lower}. Nothing to apply.`)
+                return false
+            }
+
+            console.log(`Scribe: no schema found for ${component}. Building the history index only.`)
+        }
+
+        const specs = [...(schema ? collectIndexSpecs(table, schema) : []), historyIndexSpec(table)]
+        const names = specs.map((spec) => spec.name)
+        const before = await indexValidity(t, names)
+
+        for (const spec of specs) {
+            const valid = before.get(spec.name)
+
+            if (valid) {
+                console.log(`Scribe: index ${spec.name} already exists`)
+                continue
+            }
+
+            try {
+                if (valid === false) {
+                    console.warn(`Scribe: index ${spec.name} is invalid, left by a failed or killed build`)
+                    await dropInvalidIndex(t, spec.name)
+                }
+
+                await t.none(spec.statement.replace("CREATE INDEX", "CREATE INDEX CONCURRENTLY"))
+                console.log(`Scribe: built index ${spec.name}`)
+            } catch (err) {
+                console.error(`Scribe: failed to build index ${spec.name}: ${getErrorMessage(err)}`)
+                await dropInvalidIndex(t, spec.name).catch((dropErr) =>
+                    console.error(`Scribe: failed to drop invalid index ${spec.name}: ${getErrorMessage(dropErr)}`)
+                )
+            }
+        }
+
+        const after = await indexValidity(t, names)
+        return names.every((name) => after.get(name) === true)
     }
 
     private async dbUp(): Promise<boolean> {

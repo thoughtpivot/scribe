@@ -3,12 +3,13 @@
  *
  * `npm test` runs the compiled file on Node against the Express `scribe` server.
  * `npm run test:bun` runs this source on Bun against `scribe-bun`.
- * Cases here are transport-agnostic (core CRUD, filters, schema reload, schema discovery, and `SCRIBE_APP` options).
+ * Cases here are transport-agnostic (core CRUD, filters, schema reload, schema discovery, schema apply, and `SCRIBE_APP` options).
  * Bun-only coverage stays in `src/bun`: `GET /healthz` and dependency probes.
  * GET requests that carry a JSON body are Express-only. `Bun.serve` does not expose that body.
  */
 import { DateTime } from "luxon"
 import assert from "node:assert/strict"
+import { randomBytes } from "node:crypto"
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import http, { type Server } from "node:http"
 import { tmpdir } from "node:os"
@@ -362,6 +363,41 @@ describe(`Scribe routes (${transport})`, { concurrency: false }, () => {
         assert.deepStrictEqual(res.json, row(original.data, { new_column: '"woot"' }))
     })
 
+    describe("schema apply without a schema", () => {
+        before(async () => {
+            await call("DELETE", "/Bare")
+        })
+
+        after(async () => {
+            await call("DELETE", "/Bare")
+        })
+
+        it("reports failure and creates nothing when the component table is missing", async () => {
+            assert.equal(await applySchema("Bare"), false)
+
+            const found = await withDb((db) =>
+                db.one("SELECT to_regclass('bare') IS NOT NULL AS bare, to_regclass('bare_history') IS NOT NULL AS history")
+            )
+
+            assert.deepStrictEqual(found, { bare: false, history: false })
+        })
+
+        it("builds only the history index on an existing component table", async () => {
+            await withDb(async (db) => {
+                await db.none("CREATE TABLE bare (id serial PRIMARY KEY, data jsonb)")
+                await db.none(
+                    "CREATE TABLE bare_history (id serial PRIMARY KEY, foreignKey integer REFERENCES bare (id) ON DELETE CASCADE, patches json)"
+                )
+            })
+
+            assert.equal(await applySchema("Bare"), true)
+            assert.deepStrictEqual(
+                (await indexCatalog(["bare", "bare_history"])).map(({ name, valid }) => ({ name, valid })),
+                [{ name: "bare_history_foreignkey_idx", valid: true }]
+            )
+        })
+    })
+
     describe("discovered component schemas", () => {
         const saved: {
             appHome: unknown
@@ -626,6 +662,108 @@ describe(`Scribe routes (${transport})`, { concurrency: false }, () => {
             assert.match(hits[0], /\/Hidden\/schema$/)
         })
 
+        describe("schema apply", () => {
+            const wanted = [
+                "widget_data_owner_name_btree_idx",
+                "widget_data_tags_gin_idx",
+                "widget_history_foreignkey_idx",
+                "widget_nickname_btree_idx"
+            ]
+            const widgetCatalog = async () => (await indexCatalog(["widget", "widget_history"])).map(({ name, valid }) => ({ name, valid }))
+            const allValid = (names: string[]) => names.map((name) => ({ name, valid: true }))
+
+            before(async () => {
+                await call("DELETE", "/Widget")
+            })
+
+            it("creates both tables and builds every wanted index on a component with no tables", async () => {
+                assert.equal(await applySchema("Widget"), true)
+
+                const counts = await withDb((db) =>
+                    db.one("SELECT (SELECT count(*) FROM widget)::int AS records, (SELECT count(*) FROM widget_history)::int AS history")
+                )
+
+                assert.deepStrictEqual(counts, { records: 0, history: 0 })
+                assert.deepStrictEqual(await widgetCatalog(), allValid(wanted))
+            })
+
+            it("builds nothing new on a second run", async () => {
+                assert.equal(await applySchema("Widget"), true)
+                assert.deepStrictEqual(await widgetCatalog(), allValid(wanted))
+            })
+
+            it("drops and rebuilds an invalid index under a wanted name", async () => {
+                await withDb(async (db) => {
+                    await db.none(`INSERT INTO widget (data, nickname) VALUES ('{}', '"Dup"'), ('{}', '"Dup"')`)
+                    await db.none("DROP INDEX widget_nickname_btree_idx")
+                    await assert.rejects(db.none("CREATE UNIQUE INDEX CONCURRENTLY widget_nickname_btree_idx ON widget (nickname)"))
+                })
+
+                assert.deepStrictEqual(
+                    (await widgetCatalog()).find(({ name }) => name === "widget_nickname_btree_idx"),
+                    { name: "widget_nickname_btree_idx", valid: false }
+                )
+                assert.equal(await applySchema("Widget"), true)
+
+                const nickname = (await indexCatalog(["widget"])).find(({ name }) => name === "widget_nickname_btree_idx")
+
+                assert.equal(nickname?.valid, true)
+                assert.match(nickname?.definition ?? "", /^CREATE INDEX widget_nickname_btree_idx ON \S*widget USING btree \(nickname\)$/)
+            })
+
+            it("leaves an invalid index under a name it is not building", async () => {
+                await withDb((db) => assert.rejects(db.none("CREATE UNIQUE INDEX CONCURRENTLY widget_stray ON widget (nickname)")))
+
+                assert.equal(await applySchema("Widget"), true)
+                assert.deepStrictEqual(
+                    (await widgetCatalog()).find(({ name }) => name === "widget_stray"),
+                    { name: "widget_stray", valid: false }
+                )
+
+                await withDb((db) => db.none("DROP INDEX widget_stray"))
+            })
+
+            it("drops what a failed build leaves, builds the other indexes and reports failure", async () => {
+                // Random base64 does not compress below the B-tree entry limit of about 2.7 kB.
+                const long = randomBytes(6000).toString("base64")
+
+                await withDb(async (db) => {
+                    await db.none("DROP INDEX widget_data_owner_name_btree_idx, widget_data_tags_gin_idx, widget_nickname_btree_idx")
+                    await db.none(`INSERT INTO widget (data, nickname) VALUES ($1, '"Long"')`, [{ owner: { name: long } }])
+                })
+
+                assert.equal(await applySchema("Widget"), false)
+                assert.deepStrictEqual(await widgetCatalog(), allValid(wanted.filter((name) => name !== "widget_data_owner_name_btree_idx")))
+
+                await withDb((db) => db.none(`DELETE FROM widget WHERE nickname = '"Long"'`))
+                assert.equal(await applySchema("Widget"), true)
+            })
+
+            it("builds nothing while another run holds the lock", async () => {
+                await withDb((db) => db.none("DROP INDEX widget_nickname_btree_idx"))
+
+                const result = await withDb((db) =>
+                    db.task(async (t) => {
+                        await t.one("SELECT pg_advisory_lock(hashtext('scribe schema apply widget'))")
+
+                        try {
+                            return await applySchema("Widget")
+                        } finally {
+                            await t.one("SELECT pg_advisory_unlock(hashtext('scribe schema apply widget'))")
+                        }
+                    })
+                )
+
+                assert.equal(result, false)
+                assert.deepStrictEqual(await widgetCatalog(), allValid(wanted.filter((name) => name !== "widget_nickname_btree_idx")))
+                assert.equal(await applySchema("Widget"), true)
+            })
+
+            it("rejects a name that is not a component name", async () => {
+                assert.equal(await applySchema("Widget;x"), false)
+            })
+        })
+
         it("builds a newly declared index after a reboot and keeps the one no longer declared", async () => {
             writeSchema(appHome, "components/Widget/Widget.schema.json", {
                 type: "object",
@@ -698,16 +836,8 @@ async function widgetIndexes(): Promise<string[]> {
  * @param queries
  */
 async function plans(queries: string[]): Promise<string[]> {
-    const db = pgPromise({ noWarnings: true })({
-        host: process.env.SCRIBE_APP_DB_HOST,
-        port: Number(process.env.SCRIBE_APP_DB_PORT),
-        user: process.env.SCRIBE_APP_DB_USER,
-        password: process.env.SCRIBE_APP_DB_PASS,
-        database: process.env.SCRIBE_APP_DB_NAME
-    })
-
-    try {
-        return await db.tx(async (t) => {
+    return withDb((db) =>
+        db.tx(async (t) => {
             await t.none("SET LOCAL enable_seqscan = off")
             const out: string[] = []
 
@@ -718,8 +848,59 @@ async function plans(queries: string[]): Promise<string[]> {
 
             return out
         })
+    )
+}
+
+/**
+ * Run against the test database on a connection of its own, next to the HTTP calls.
+ *
+ * @param run
+ */
+async function withDb<T>(run: (db: pgPromise.IDatabase<Record<string, never>>) => Promise<T>): Promise<T> {
+    const db = pgPromise({ noWarnings: true })({
+        host: process.env.SCRIBE_APP_DB_HOST,
+        port: Number(process.env.SCRIBE_APP_DB_PORT),
+        user: process.env.SCRIBE_APP_DB_USER,
+        password: process.env.SCRIBE_APP_DB_PASS,
+        database: process.env.SCRIBE_APP_DB_NAME
+    })
+
+    try {
+        return await run(db)
     } finally {
         await db.$pool.end()
+    }
+}
+
+/**
+ * Indexes other than the primary keys on the given tables, ordered by name.
+ *
+ * @param tables lower-case table names
+ */
+function indexCatalog(tables: string[]): Promise<Array<{ name: string; valid: boolean; definition: string }>> {
+    return withDb((db) =>
+        db.any(
+            `SELECT c.relname AS name, i.indisvalid AS valid, pg_get_indexdef(i.indexrelid) AS definition
+             FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid
+             WHERE t.relname IN ($1:csv) AND NOT i.indisprimary ORDER BY c.relname`,
+            [tables]
+        )
+    )
+}
+
+/**
+ * Run schema apply the way the binaries do: a fresh core, one run, then close.
+ *
+ * @param component
+ */
+async function applySchema(component: string): Promise<boolean> {
+    const { createCore } = await import("./core.js")
+    const core = await createCore()
+
+    try {
+        return await core.schemaApply(component)
+    } finally {
+        await core.close()
     }
 }
 
