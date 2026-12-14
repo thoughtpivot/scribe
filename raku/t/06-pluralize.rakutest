@@ -1,0 +1,18 @@
+use v6.d;
+use Test;
+use Scribe::Pluralize;
+
+plan 12;
+
+is pluralize('user'), 'users', 'regular noun';
+is pluralize('category'), 'categories', 'consonant + y -> ies';
+is pluralize('day'), 'days', 'vowel + y -> ys';
+is pluralize('box'), 'boxes', 'x -> xes';
+is pluralize('bus'), 'buses', 's -> ses';
+is pluralize('match'), 'matches', 'ch -> ches';
+is pluralize('person'), 'people', 'irregular person';
+is pluralize('Child'), 'Children', 'irregular capitalized';
+is pluralize('users'), 'users', 'already plural';
+is pluralize('data'), 'data', 'uncountable';
+is pluralize('user_profile'), 'user_profiles', 'subcomponent underscore';
+is pluralize(''), '', 'empty string';

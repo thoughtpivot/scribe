@@ -55,7 +55,7 @@ my-app/
 └── dist/              # Production build output
 ```
 
-`scribe` and `scribe-bun` discover each `*.schema.json` under `--app_home` at startup and use that file as the component schema. A subcomponent keeps the parent path: `components/Users/Profile/Profile.schema.json` is `Users/Profile`.
+`scribe`, `scribe-bun`, and `scribe-raku` discover each `*.schema.json` under `--app_home` at startup and use that file as the component schema. A subcomponent keeps the parent path: `components/Users/Profile/Profile.schema.json` is `Users/Profile`.
 
 ## How Data Components Work
 
@@ -327,31 +327,34 @@ yarn add @thoughtpivot/scribe
 
 This package was previously published as `@spytech/scribe`.
 
-`@thoughtpivot/scribe` is the published package. It ships two binaries:
+`@thoughtpivot/scribe` is the published npm package (shipping `scribe` and `scribe-bun`), and `raku/` contains the standalone Raku distribution (`scribe-raku`). Together Scribe ships three runtimes:
 
 -   **`scribe`** — Node server. Cluster mode: the primary creates the database, then forks one worker per CPU and replaces a worker that exits.
 -   **`scribe-bun`** — one Bun process (`#!/usr/bin/env bun`). `Bun.serve` handles the same core routes and adds `GET /healthz`.
+-   **`scribe-raku`** — native Raku server (`raku/bin/scribe-raku`, built on Cro::HTTP, DB::Pg, and Redis). Drop-in replacement serving the same HTTP API, `GET /healthz`, Postgres tables, and Redis schema cache.
 
-How to run each, and the shared environment variables and options, are in [Two runtimes](#two-runtimes) and [Bun runtime](#bun-runtime). The same split in [Flight](https://github.com/thoughtpivot/flight#bun-runtime) is the model for these docs.
+How to run each, and the shared environment variables and options, are in [Three runtimes](#three-runtimes), [Bun runtime](#bun-runtime), and [Raku runtime](#raku-runtime). The same split in [Flight](https://github.com/thoughtpivot/flight#bun-runtime) is the model for these docs.
 
 ## Requirements
 
 -   **Node.js** `^20.19 || >=22.12` (the `scribe` binary; this matches `engines` in `package.json`)
 -   **[Bun](https://bun.sh)** (the `scribe-bun` binary and `npm run test:bun`)
+-   **[Rakudo](https://rakudo.org)** (`raku` 6.d), `zef`, and `libpq` (the `scribe-raku` binary in `raku/` and `zef test ./raku`)
 -   **PostgreSQL**
--   **Redis** (schema cache on both runtimes; `GET /healthz` on Bun requires Postgres and Redis)
+-   **Redis** (schema cache on all runtimes; `GET /healthz` on Bun and Raku requires Postgres and Redis)
 
-## Two runtimes
+## Three runtimes
 
-One package, two entrypoints. Both load the options in `src/core.ts` and talk to the same Postgres database and Redis schema cache. `scribe` is the Node/Express server. `scribe-bun` is the Bun server.
+`scribe` (Node/Express) and `scribe-bun` (Bun) share `src/core.ts` in the npm package. `scribe-raku` is a native Raku distribution under [`raku/`](raku/) built on Cro::HTTP, DB::Pg, and Redis. All three load the same `SCRIBE_APP_*` environment variables and CLI flags and talk to the same Postgres tables and Redis schema cache, so one database can be served by any runtime.
 
-| | `scribe` | `scribe-bun` |
-| --- | --- | --- |
-| Runtime | Node, `node:cluster` | Single Bun process |
-| HTTP | Express | `Bun.serve` |
-| Process model | Primary plus one worker per CPU; a worker that exits is forked again | One process, no cluster |
-| Production logs | `--mode production` writes `{home}/logs/{name}.{pid}.json` | Startup line on stdout |
-| Health | Workers accept traffic on `--port` | `GET /healthz` |
+| | `scribe` | `scribe-bun` | `scribe-raku` |
+| --- | --- | --- | --- |
+| Runtime | Node, `node:cluster` | Single Bun process | Single Raku (Rakudo / MoarVM) process |
+| HTTP | Express | `Bun.serve` | `Cro::HTTP::Server` |
+| Postgres / Redis | `pg-promise`, `redis` | `pg-promise`, `redis` | `DB::Pg`, `Redis` |
+| Process model | Primary plus one worker per CPU; a worker that exits is forked again | One process, no cluster | One async Cro process |
+| Production logs | `--mode production` writes `{home}/logs/{name}.{pid}.json` | Startup line on stdout | Startup line on stdout |
+| Health | Workers accept traffic on `--port` | `GET /healthz` | `GET /healthz` |
 
 ### Run `scribe`
 
@@ -409,9 +412,39 @@ From a clone of this repo:
 bun src/bun/server.ts --port 1337 --mode development
 ```
 
-Both commands call `tryCreateDb()` before serving traffic. That creates `SCRIBE_APP_DB_NAME` when the database is not already there.
+### Run `scribe-raku`
 
-`npm test` builds, then runs the shared route suite, schema discovery tests, and migration runner tests with `node --test` against the Express `scribe` server. `npm run test:bun` runs those same files with `bun test` against `scribe-bun`, plus the Bun-only checks in `src/bun`.
+Rakudo (`raku`), `zef`, and `libpq` must be installed. From a clone of this repo:
+
+```bash
+zef install --deps-only ./raku
+
+SCRIBE_APP_DB_HOST=localhost \
+SCRIBE_APP_DB_USER=your_user \
+SCRIBE_APP_DB_PASS=your_password \
+SCRIBE_APP_DB_NAME=your_database \
+raku -I raku/lib raku/bin/scribe-raku --port 1337 --mode development
+```
+
+Or install locally so `scribe-raku` is on your PATH:
+
+```bash
+zef install ./raku
+scribe-raku --port 1337 --mode development
+```
+
+All three commands create `SCRIBE_APP_DB_NAME` at startup when the database is not already there.
+
+`npm test` builds, then runs the shared route suite, schema discovery tests, and migration runner tests with `node --test` against the Express `scribe` server. `npm run test:bun` runs those same files with `bun test` against `scribe-bun`, plus the Bun-only checks in `src/bun`. `zef test ./raku` runs the Raku-native unit and integration tests.
+
+A language-neutral HTTP conformance suite (`test/conformance/http-conformance.test.mjs`) runs the same HTTP cases against all three runtimes:
+
+```bash
+npm run test:conformance:node
+npm run test:conformance:bun
+npm run test:conformance:raku
+npm run test:conformance:cross
+```
 
 ### Environment variables and options
 
@@ -514,9 +547,29 @@ The Bun server uses `Bun.serve` and loads that TypeScript file directly. It serv
 
 If either check fails, the response is HTTP 503. `status` is `unhealthy`, and `db` and `redis` are each `up` or `down`.
 
-Every `SCRIBE_APP_*` variable and CLI flag in [Two runtimes](#two-runtimes) applies here, including schema lookup. Bun does not read a second configuration file.
+Every `SCRIBE_APP_*` variable and CLI flag in [Three runtimes](#three-runtimes) applies here, including schema lookup. Bun does not read a second configuration file.
 
 `npm run test:bun` runs `bun test` on `src/routes.test.ts`, `src/schema-discovery.test.ts`, `src/migrations.test.ts`, and `src/bun`. `npm test` runs the route, schema discovery, and migration files on Node after the TypeScript build.
+
+## Raku runtime
+
+`scribe-raku` is a self-contained Raku distribution under [`raku/`](raku/) with its own `META6.json` (`Scribe`, versioned alongside `@thoughtpivot/scribe`). It is built on `Cro::HTTP`, `DB::Pg`, `Redis`, and `JSON::Fast`.
+
+From a clone of this repo:
+
+```bash
+zef install --deps-only ./raku
+raku -I raku/lib raku/bin/scribe-raku --port 1337
+```
+
+Every `SCRIBE_APP_*` variable, `.env` setting, and CLI flag in [Three runtimes](#three-runtimes) applies here, including `--app_home` schema discovery, `--exclude_paths`, `--schema-base-url`, `--require-schema`, and `--payload-limit`.
+
+-   Serves the same component and subcomponent HTTP API, `POST /sql`, version history (`/history`), Time Machine, and recursive relationships (`parents`, `children`, `referenceComponent`).
+-   Exposes `GET /healthz` with the same `200` / `503` Postgres + Redis contract as `scribe-bun`.
+-   Uses the same PostgreSQL tables (`<component>`, `<component>_history`, `scribe_migrations`) and Redis logical DB (`SCRIBE_APP_REDIS_SCHEMA_DB`, default `1`), with wire-compatible `diff-match-patch` history patches so records and history can be read and updated across Node, Bun, and Raku.
+-   Includes `Scribe::Migrations` supporting `.migration.raku`, `.migration.rakumod`, and `.migration.sql` files recorded in `scribe_migrations`.
+
+See [`raku/README.md`](raku/README.md) for Raku-specific details, testing, known differences, and manual `fez` publishing instructions.
 
 ## Usage Examples
 
@@ -902,7 +955,7 @@ const getRecentActivity = async () => {
 
 ## API Endpoints
 
--   `GET /healthz` - Bun server (`scribe-bun`) only. `200` when Postgres and Redis are up; `503` otherwise. See [Bun runtime](#bun-runtime).
+-   `GET /healthz` - Bun (`scribe-bun`) and Raku (`scribe-raku`) servers. `200` when Postgres and Redis are up; `503` otherwise. See [Bun runtime](#bun-runtime) and [Raku runtime](#raku-runtime).
 -   `POST /:component` - Create a new record
 -   `GET /:component/:id` - Get a record by ID
 -   `GET /:component/all` - Get all records

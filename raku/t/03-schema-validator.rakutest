@@ -1,0 +1,151 @@
+use v6.d;
+use Test;
+use JSON::Fast;
+use Scribe::SchemaValidator;
+
+plan 8;
+
+subtest 'validates default.table.schema.json' => {
+    my $schema-file = $?FILE.IO.parent.parent.add('resources').add('default.table.schema.json');
+    my %schema = from-json($schema-file.slurp(:enc<utf-8>));
+    my $v = Scribe::SchemaValidator.new(:%schema);
+
+    my %valid = %(
+        data          => { something => 'hello', ids => [1, 2, 3] },
+        date_created  => '2026-12-12T23:00:00.000Z',
+        date_modified => '2026-12-13T23:00:00.000Z',
+        created_by    => 2,
+        modified_by   => 2,
+    );
+    ok $v.validate(%valid)<valid>, 'valid default record passes';
+
+    my %missing = %valid.clone;
+    %missing<created_by>:delete;
+    my %res-missing = $v.validate(%missing);
+    nok %res-missing<valid>, 'missing required field fails';
+    like to-json(%res-missing<errors>), /created_by/, 'error mentions missing property';
+
+    my %extra = %valid.clone;
+    %extra<bogus> = 1;
+    nok $v.validate(%extra)<valid>, 'additionalProperties: false rejects extra field';
+
+    my %bad-dt = %valid.clone;
+    %bad-dt<date_created> = 'not-a-date';
+    nok $v.validate(%bad-dt)<valid>, 'invalid date-time format fails';
+};
+
+subtest 'distinguishes Bool from Int and Number in Raku' => {
+    my $v = Scribe::SchemaValidator.new(schema => %(
+        type => 'object',
+        properties => %(
+            count => { type => 'integer' },
+            ratio => { type => 'number' },
+            flag  => { type => 'boolean' },
+        ),
+    ));
+    ok $v.validate({ count => 5, ratio => 1.5, flag => True })<valid>;
+    nok $v.validate({ count => True })<valid>, 'Bool rejected for integer';
+    nok $v.validate({ ratio => False })<valid>, 'Bool rejected for number';
+    nok $v.validate({ flag => 1 })<valid>, 'Int rejected for boolean';
+    nok $v.validate({ count => 1.5 })<valid>, 'float rejected for integer';
+};
+
+subtest 'string constraints and formats' => {
+    my $v = Scribe::SchemaValidator.new(schema => %(
+        type => 'object',
+        properties => %(
+            sku   => { type => 'string', pattern => '^[A-Z0-9-]+$', minLength => 2, maxLength => 10 },
+            email => { type => 'string', format => 'email' },
+            site  => { type => 'string', format => 'uri' },
+            id    => { type => 'string', format => 'uuid' },
+        ),
+    ));
+    ok $v.validate({
+        sku   => 'ABC-123',
+        email => 'ada@example.com',
+        site  => 'https://example.com/path',
+        id    => '550e8400-e29b-41d4-a716-446655440000',
+    })<valid>;
+    nok $v.validate({ sku => 'a' })<valid>, 'minLength & pattern fail';
+    nok $v.validate({ email => 'not-an-email' })<valid>, 'invalid email fails';
+    nok $v.validate({ site => 'no-scheme' })<valid>, 'invalid uri fails';
+    nok $v.validate({ id => '12345' })<valid>, 'invalid uuid fails';
+};
+
+subtest 'numeric constraints' => {
+    my $v = Scribe::SchemaValidator.new(schema => %(
+        type => 'number',
+        minimum => 0,
+        maximum => 100,
+        multipleOf => 5,
+    ));
+    ok $v.validate(0)<valid>;
+    ok $v.validate(25)<valid>;
+    nok $v.validate(-5)<valid>;
+    nok $v.validate(105)<valid>;
+    nok $v.validate(7)<valid>;
+};
+
+subtest 'enum and const' => {
+    my $v = Scribe::SchemaValidator.new(schema => %(
+        type => 'object',
+        properties => %(
+            status => { enum => ['active', 'inactive'] },
+            ver    => { const => 2 },
+        ),
+    ));
+    ok $v.validate({ status => 'active', ver => 2 })<valid>;
+    nok $v.validate({ status => 'unknown', ver => 2 })<valid>;
+    nok $v.validate({ status => 'active', ver => 3 })<valid>;
+};
+
+subtest 'array constraints' => {
+    my $v = Scribe::SchemaValidator.new(schema => %(
+        type => 'array',
+        minItems => 1,
+        maxItems => 3,
+        uniqueItems => True,
+        items => { type => 'integer' },
+    ));
+    ok $v.validate([1, 2, 3])<valid>;
+    nok $v.validate([])<valid>, 'minItems';
+    nok $v.validate([1, 2, 3, 4])<valid>, 'maxItems';
+    nok $v.validate([1, 1])<valid>, 'uniqueItems';
+    nok $v.validate([1, 'two'])<valid>, 'items type';
+};
+
+subtest 'local and remote $ref resolution' => {
+    my $v = Scribe::SchemaValidator.new(
+        schema => %(
+            definitions => %(
+                Tag => { type => 'string', minLength => 2 },
+            ),
+            type => 'object',
+            required => ['tag', 'ext'],
+            properties => %(
+                tag => { '$ref' => '#/definitions/Tag' },
+                ext => { '$ref' => 'http://example.invalid/ext.json' },
+            ),
+        ),
+        ref-loader => -> Str $uri {
+            { type => 'integer', minimum => 10 }
+        },
+    );
+    ok $v.validate({ tag => 'ok', ext => 12 })<valid>;
+    nok $v.validate({ tag => 'x', ext => 12 })<valid>, 'local $ref rejects';
+    nok $v.validate({ tag => 'ok', ext => 5 })<valid>, 'remote $ref rejects';
+};
+
+subtest 'combinators allOf, anyOf, oneOf, not' => {
+    my $v = Scribe::SchemaValidator.new(schema => %(
+        allOf => [
+            { type => 'integer' },
+            { anyOf => [{ minimum => 10 }, { maximum => 2 }] },
+            { not => { const => 13 } },
+        ],
+    ));
+    ok $v.validate(1)<valid>;
+    ok $v.validate(15)<valid>;
+    nok $v.validate(5)<valid>, 'fails anyOf';
+    nok $v.validate(13)<valid>, 'fails not';
+};

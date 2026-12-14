@@ -1,0 +1,25 @@
+#!/usr/bin/env raku
+use v6.d;
+
+use Scribe::Config;
+use Scribe::Core;
+use Scribe::Server;
+
+my $config = Scribe::Config.from-env-and-args(@*ARGS);
+
+if $config.help {
+    print $config.usage;
+    exit 0;
+}
+
+try-create-db($config);
+
+my $core = Scribe::Core.new(:$config);
+my $server = Scribe::Server.new(:$config, :$core).start;
+
+react {
+    whenever signal(SIGINT, SIGTERM) {
+        $server.stop;
+        done;
+    }
+}
