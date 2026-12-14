@@ -6,6 +6,7 @@ name: CI
 #   Test (Node 22, Postgres 12)
 #   Test (Node 22, Postgres 16)
 #   Test (Bun, Postgres 16)
+#   Test (Raku, Postgres 16)
 
 on:
     pull_request:
@@ -78,6 +79,9 @@ jobs:
             - name: Test
               run: npm test
 
+            - name: Conformance (Node)
+              run: npm run test:conformance:node
+
     test-bun:
         name: Test (Bun, Postgres 16)
         runs-on: ubuntu-latest
@@ -132,3 +136,79 @@ jobs:
 
             - name: Test
               run: npm run test:bun
+
+            - name: Conformance (Bun)
+              run: npm run test:conformance:bun
+
+    test-raku:
+        name: Test (Raku, Postgres 16)
+        runs-on: ubuntu-latest
+        services:
+            postgres:
+                image: postgres:16
+                env:
+                    POSTGRES_USER: postgres
+                    POSTGRES_PASSWORD: postgres
+                    POSTGRES_DB: postgres
+                ports:
+                    - 5432:5432
+                options: >-
+                    --health-cmd "pg_isready -U postgres"
+                    --health-interval 10s
+                    --health-timeout 5s
+                    --health-retries 5
+            redis:
+                image: redis:7
+                ports:
+                    - 6379:6379
+                options: >-
+                    --health-cmd "redis-cli ping"
+                    --health-interval 10s
+                    --health-timeout 5s
+                    --health-retries 5
+        env:
+            SCRIBE_APP_DB_HOST: 127.0.0.1
+            SCRIBE_APP_DB_PORT: 5432
+            SCRIBE_APP_DB_USER: postgres
+            SCRIBE_APP_DB_PASS: postgres
+            SCRIBE_APP_DB_NAME: test
+            SCRIBE_APP_REDIS_HOST: 127.0.0.1
+            SCRIBE_APP_REDIS_PORT: 6379
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Install native libraries
+              run: sudo apt-get update -qq && sudo apt-get install -y -qq libpq-dev libssl-dev
+
+            - name: Setup Raku
+              uses: Raku/setup-raku@v1
+
+            - name: Ensure zef
+              run: |
+                  if ! command -v zef >/dev/null 2>&1; then
+                      git clone --depth 1 https://github.com/ugexe/zef.git /tmp/zef
+                      (cd /tmp/zef && raku -I. bin/zef install .)
+                  fi
+                  echo "$HOME/.raku/bin" >> "$GITHUB_PATH"
+
+            - name: Install Raku dependencies
+              run: zef install --deps-only --/test ./raku
+
+            - name: Test (Raku native)
+              run: zef test ./raku
+
+            - name: Setup Node.js
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: npm
+
+            - name: Install Node dependencies and build
+              run: npm ci && npm run build
+
+            - name: Conformance (Raku)
+              run: npm run test:conformance:raku
+
+            - name: Cross-runtime compatibility (Node <-> Raku)
+              run: npm run test:conformance:cross
