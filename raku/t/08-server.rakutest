@@ -1,0 +1,261 @@
+use v6.d;
+use Test;
+use Cro::HTTP::Client;
+use JSON::Fast;
+use Redis;
+use Scribe;
+use Scribe::Config;
+use Scribe::Core;
+
+plan 10;
+
+my $db-host    = %*ENV<SCRIBE_APP_DB_HOST> // '127.0.0.1';
+my $db-port    = (%*ENV<SCRIBE_APP_DB_PORT> // 5432).Int;
+my $db-user    = %*ENV<SCRIBE_APP_DB_USER> // 'postgres';
+my $db-pass    = %*ENV<SCRIBE_APP_DB_PASS> // 'postgres';
+my $db-name    = %*ENV<SCRIBE_APP_DB_NAME> // 'scribe_raku_test';
+my $redis-host = %*ENV<SCRIBE_APP_REDIS_HOST> // '127.0.0.1';
+my $redis-port = (%*ENV<SCRIBE_APP_REDIS_PORT> // 6379).Int;
+
+my $config = Scribe::Config.new(
+    host       => '127.0.0.1',
+    port       => 0,
+    db-host    => $db-host,
+    db-port    => $db-port,
+    db-user    => $db-user,
+    db-pass    => $db-pass,
+    db-name    => $db-name,
+    redis-host => $redis-host,
+    redis-port => $redis-port,
+);
+
+my $server = open-scribe(:$config, :create-db);
+my $base   = "http://127.0.0.1:{$server.port}";
+
+END {
+    try { $server.stop } if $server.defined;
+}
+
+sub http-req(Str $method, Str $path, :$body) {
+    my %opts;
+    if $body.defined {
+        %opts<content-type> = 'application/json';
+        %opts<body> = to-json($body, :!pretty);
+    }
+    my $resp;
+    try {
+        $resp = await Cro::HTTP::Client.request($method, "$base$path", |%opts);
+        CATCH {
+            when X::Cro::HTTP::Error {
+                $resp = .response;
+            }
+        }
+    }
+    my $text = await $resp.body-text;
+    my $parsed = $text eq '' ?? '' !! (try { from-json($text) } // $text);
+    return %( status => $resp.status, text => $text, json => $parsed );
+}
+
+subtest 'GET / and GET /healthz' => {
+    my %root = http-req('GET', '/');
+    is %root<status>, 200, 'GET / returns 200';
+    is %root<text>, '', 'GET / returns empty body';
+
+    my %health = http-req('GET', '/healthz');
+    is %health<status>, 200, 'GET /healthz returns 200';
+    is-deeply %health<json>, { status => 'healthy', db => 'up', redis => 'up' }, 'healthz reports db and redis up';
+};
+
+subtest 'unhandled route returns 400 Unhandled Route' => {
+    my %res = http-req('GET', '/nope/not/a/route');
+    is %res<status>, 400;
+    is %res<text>, 'Unhandled Route';
+};
+
+subtest 'CRUD lifecycle and subcomponents' => {
+    is http-req('DELETE', '/raku_smoke')<status>, 200;
+    is http-req('DELETE', '/raku_smoke/sub')<status>, 200;
+
+    my $t1 = '2026-12-12T10:00:00.000Z';
+    my $t2 = '2026-12-13T10:00:00.000Z';
+    my %rec = %(
+        data          => { something => 'hello', ids => [1, 3, 5] },
+        date_created  => $t1,
+        date_modified => $t1,
+        created_by    => 2,
+        modified_by   => 2,
+    );
+
+    my %created = http-req('POST', '/raku_smoke', :body(%rec));
+    is %created<status>, 200;
+    is %created<json>[0]<id>, 1;
+    is-deeply %created<json>[0]<data>, %rec<data>;
+    is %created<json>[0]<date_created>, $t1;
+
+    my %all = http-req('GET', '/raku_smoke/all');
+    is %all<status>, 200;
+    is-deeply %all<json>, %created<json>;
+
+    my %one = http-req('GET', '/raku_smoke/1');
+    is %one<status>, 200;
+    is-deeply %one<json>, %created<json>;
+
+    my %sub = http-req('POST', '/raku_smoke/sub', :body(%rec));
+    is %sub<status>, 200;
+    is %sub<json>[0]<id>, 1;
+
+    is http-req('GET', '/raku_smoke/sub/all')<json>.elems, 1;
+    is http-req('DELETE', '/raku_smoke/sub/1')<status>, 200;
+    is http-req('GET', '/raku_smoke/sub/all')<json>.elems, 0;
+};
+
+subtest 'history and Time Machine' => {
+    my $t1 = '2026-12-12T10:00:00.000Z';
+    my $t2 = '2026-12-13T10:00:00.000Z';
+    my $t3 = '2026-12-13T12:00:00.000Z';
+
+    my %upd = http-req('PUT', '/raku_smoke/1', :body(%(
+        data          => { something => 'updated', ids => [1, 3, 5] },
+        date_created  => $t1,
+        date_modified => $t2,
+        created_by    => 2,
+        modified_by   => 2,
+    )));
+    is %upd<status>, 200;
+    is %upd<json>[0]<data><something>, 'updated';
+
+    my %hist = http-req('GET', '/raku_smoke/1/history');
+    is %hist<status>, 200;
+    is %hist<json>.elems, 2, 'two versions in history';
+    is %hist<json>[0]<data><something>, 'updated', 'newest first';
+    is %hist<json>[1]<data><something>, 'hello', 'original second';
+
+    # Time Machine query at t1 should recover original version
+    my $tm-param = to-json({ key => 'date_modified', timestamp => '2026-12-12T12:00:00.000Z' }, :!pretty);
+    my %tm-old = http-req('POST', '/raku_smoke/all', :body({ timeMachine => $tm-param }));
+    is %tm-old<status>, 200;
+    is %tm-old<json>[0]<data><something>, 'hello', 'time machine returns v1 at earlier timestamp';
+
+    # Time Machine query at t3 should return updated version
+    my $tm-new-param = to-json({ key => 'date_modified', timestamp => $t3 }, :!pretty);
+    my %tm-new = http-req('POST', '/raku_smoke/all', :body({ timeMachine => $tm-new-param }));
+    is %tm-new<status>, 200;
+    is %tm-new<json>[0]<data><something>, 'updated', 'time machine returns v2 at later timestamp';
+};
+
+subtest 'filtering, filter2, and groupBy' => {
+    is http-req('GET', '/raku_smoke/all?filter[created_by][0]=2')<json>.elems, 1;
+    is http-req('GET', '/raku_smoke/all?filter[created_by][0]=99')<json>.elems, 0;
+    is http-req('GET', '/raku_smoke/all?filter2[data.ids][0]=contains&filter2[data.ids][1][0]=3')<json>.elems, 1;
+    is http-req('GET', '/raku_smoke/all?filter2[data.something][0]=is%20one%20of&filter2[data.something][1]=updated')<json>.elems, 1;
+    is http-req('GET', '/raku_smoke/all?filter2[id][0]=invalid_op&filter2[id][1]=1')<status>, 400;
+
+    my %grouped = http-req('GET', '/raku_smoke/all?groupBy=data.something');
+    is %grouped<status>, 200;
+    is %grouped<json><updated>.elems, 1;
+};
+
+subtest 'relationships: parents, children, and references' => {
+    http-req('DELETE', '/raku_node');
+    http-req('DELETE', '/raku_ref');
+
+    my $ts = '2026-12-13T00:00:00.000Z';
+    http-req('POST', '/raku_node', :body(%( data => { name => 'root' }, date_created => $ts, date_modified => $ts, created_by => 1, modified_by => 1 )));
+    http-req('POST', '/raku_node', :body(%( data => { name => 'child', parentId => 1 }, date_created => $ts, date_modified => $ts, created_by => 1, modified_by => 1 )));
+    http-req('POST', '/raku_node', :body(%( data => { name => 'grandchild', parentId => 2 }, date_created => $ts, date_modified => $ts, created_by => 1, modified_by => 1 )));
+
+    my %parents = http-req('GET', '/raku_node/3?parents=parentId');
+    is %parents<status>, 200;
+    is-deeply %parents<json>.map(*<id>).Array, [3, 2, 1], 'parents chain ordered by depth';
+
+    my %children = http-req('GET', '/raku_node/1?children=parentId');
+    is %children<status>, 200;
+    is-deeply %children<json>.map(*<id>).Array, [1, 2, 3], 'children tree ordered by depth';
+
+    http-req('POST', '/raku_ref', :body(%( data => { label => 'order1', raku_nodes => [1, 2] }, date_created => $ts, date_modified => $ts, created_by => 1, modified_by => 1 )));
+    my %refs = http-req('GET', '/raku_node/2?referenceComponent=raku_ref');
+    is %refs<status>, 200;
+    is %refs<json>.elems, 1;
+    is %refs<json>[0]<data><label>, 'order1', 'pluralized referenceComponent lookup';
+
+    is http-req('GET', '/raku_node/1?parents=parentId&children=parentId')<status>, 400, 'rejects parents + children';
+    is http-req('GET', '/raku_node/1?parents=parentId&referenceComponent=raku_ref')<status>, 400, 'rejects parents + referenceComponent';
+};
+
+subtest 'POST /sql' => {
+    my %ok = http-req('POST', '/sql', :body({ query => 'SELECT 1 AS ok' }));
+    is %ok<status>, 200;
+    is-deeply %ok<json>, [%( ok => 1 ),];
+
+    my %missing = http-req('POST', '/sql', :body({}));
+    is %missing<status>, 400;
+    is %missing<text>, 'Missing query property.';
+
+    my %bad = http-req('POST', '/sql', :body({ query => 'SELECT * FROM totally_missing_table_xyz' }));
+    is %bad<status>, 500;
+};
+
+subtest 'DELETE /:component/:id and DELETE /:component/all' => {
+    is http-req('DELETE', '/raku_node/3')<status>, 200;
+    is http-req('GET', '/raku_node/all')<json>.elems, 2;
+    is http-req('DELETE', '/raku_node/all')<status>, 200;
+    is http-req('GET', '/raku_node/all')<json>.elems, 0;
+};
+
+subtest 'Redis schema cache layout matches Node/Bun (DB 1, component key)' => {
+    my $tmp = $*TMPDIR.add("scribe-raku-cache-{$*PID}");
+    $tmp.add('components/CachedItem').mkdir;
+    my $schema = %(
+        type                 => 'object',
+        additionalProperties => False,
+        required             => ['data', 'tag'],
+        properties           => %(
+            data => { type => 'object' },
+            tag  => { type => 'string' },
+        ),
+    );
+    $tmp.add('components/CachedItem/CachedItem.schema.json').spurt(to-json($schema, :!pretty));
+
+    my $cfg2 = Scribe::Config.new(
+        host       => '127.0.0.1',
+        port       => 0,
+        db-host    => $db-host,
+        db-port    => $db-port,
+        db-user    => $db-user,
+        db-pass    => $db-pass,
+        db-name    => $db-name,
+        redis-host => $redis-host,
+        redis-port => $redis-port,
+        app-home   => $tmp.Str,
+    );
+    my $srv2 = open-scribe(:config($cfg2));
+    LEAVE {
+        try { $srv2.stop };
+        try { $tmp.add('components/CachedItem/CachedItem.schema.json').unlink };
+        try { $tmp.add('components/CachedItem').rmdir };
+        try { $tmp.add('components').rmdir };
+        try { $tmp.rmdir };
+    }
+
+    my $resp = await Cro::HTTP::Client.post(
+        "http://127.0.0.1:{$srv2.port}/CachedItem",
+        content-type => 'application/json',
+        body         => to-json({ data => { x => 1 }, tag => 'v1' }, :!pretty),
+    );
+    is $resp.status, 200, 'created CachedItem with discovered schema';
+
+    my $r = Redis.new("$redis-host:$redis-port", decode_response => True);
+    $r.select(1);
+    my $cached-raw = $r.get('CachedItem');
+    $r.quit;
+    ok $cached-raw.defined, 'schema written to Redis DB 1 under exact component key';
+    is-deeply from-json($cached-raw), $schema, 'cached schema JSON matches';
+};
+
+subtest 'cleanup test tables' => {
+    is http-req('DELETE', '/raku_smoke')<status>, 200;
+    is http-req('DELETE', '/raku_smoke/sub')<status>, 200;
+    is http-req('DELETE', '/raku_node')<status>, 200;
+    is http-req('DELETE', '/raku_ref')<status>, 200;
+    is http-req('DELETE', '/CachedItem')<status>, 200;
+};

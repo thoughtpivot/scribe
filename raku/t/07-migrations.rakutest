@@ -1,0 +1,211 @@
+use v6.d;
+use Test;
+use DB::Pg;
+use Scribe::Config;
+use Scribe::Core;
+use Scribe::Migrations;
+
+plan 7;
+
+my $db-host = %*ENV<SCRIBE_APP_DB_HOST> // '127.0.0.1';
+my $db-port = (%*ENV<SCRIBE_APP_DB_PORT> // 5432).Int;
+my $db-user = %*ENV<SCRIBE_APP_DB_USER> // 'postgres';
+my $db-pass = %*ENV<SCRIBE_APP_DB_PASS> // 'postgres';
+my $db-name = "scribe_raku_mig_{$*PID}";
+
+sub make-temp-dir(--> IO::Path) {
+    my $dir = $*TMPDIR.add("scribe-raku-mig-{$*PID}-{1000000.rand.Int}");
+    $dir.mkdir;
+    return $dir;
+}
+
+sub rm-rf(IO::Path $p) {
+    return unless $p.e;
+    if $p.d {
+        for $p.dir -> $child { rm-rf($child) }
+        $p.rmdir;
+    } else {
+        $p.unlink;
+    }
+}
+
+sub write-text(IO::Path $root, Str $rel, Str $contents) {
+    my $abs = $root.add($rel);
+    $abs.parent.mkdir;
+    $abs.spurt($contents);
+}
+
+subtest 'discovery sorts by filename and skips node_modules' => {
+    my $root = make-temp-dir();
+    LEAVE { rm-rf($root) }
+    write-text($root, 'nested/20240102000000.b.migration.raku', '');
+    write-text($root, '20240103000000.c.migration.sql', '');
+    write-text($root, '20240101000000.a.migration.rakumod', '');
+    write-text($root, 'node_modules/pkg/000.skip.migration.raku', '');
+    write-text($root, 'notes.migration.raku.bak', '');
+
+    my @names = discover-migration-files($root.Str).map(*.IO.basename);
+    is-deeply @names.Array, [
+        '20240101000000.a.migration.rakumod',
+        '20240102000000.b.migration.raku',
+        '20240103000000.c.migration.sql',
+    ], 'sorted by filename and ignores node_modules & non-migration files';
+};
+
+subtest 'discovery rejects duplicate filenames' => {
+    my $root = make-temp-dir();
+    LEAVE { rm-rf($root) }
+    write-text($root, 'one/20240101000000.same.migration.raku', '');
+    write-text($root, 'two/20240101000000.same.migration.raku', '');
+    throws-like { discover-migration-files($root.Str) }, Exception, message => /'Duplicate migration filename 20240101000000.same.migration.raku'/;
+};
+
+subtest 'discovery returns no files when directory is missing' => {
+    is-deeply discover-migration-files($*TMPDIR.add("scribe-mig-missing-{$*PID}").Str).Array, [];
+};
+
+# --- Postgres integration tests ---
+my $cfg = Scribe::Config.new(
+    db-host => $db-host,
+    db-port => $db-port,
+    db-user => $db-user,
+    db-pass => $db-pass,
+    db-name => $db-name,
+);
+
+my $admin = DB::Pg.new(conninfo => build-conninfo($cfg, :dbname<postgres>));
+try { $admin.execute("DROP DATABASE IF EXISTS \"$db-name\"") };
+$admin.execute("CREATE DATABASE \"$db-name\"");
+
+my $pg = DB::Pg.new(conninfo => build-conninfo($cfg));
+
+END {
+    try { $pg.finish } if $pg.defined;
+    try { $admin.execute("DROP DATABASE IF EXISTS \"$db-name\"") } if $admin.defined;
+    try { $admin.finish } if $admin.defined;
+}
+
+subtest 'stores filenames as primary key and has no version column' => {
+    $pg.execute("DROP TABLE IF EXISTS {MIGRATIONS-TABLE}");
+    is-deeply applied-migration-filenames($pg).Array, [];
+
+    my @cols = $pg.query(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = \$1 ORDER BY column_name",
+        MIGRATIONS-TABLE
+    ).hashes.map(*<column_name>);
+    is-deeply @cols.Array, ['applied_at', 'filename'], 'exact schema columns';
+
+    $pg.query("INSERT INTO {MIGRATIONS-TABLE} (filename) VALUES (\$1)", '20240101000000.users.migration.raku');
+    my Bool $caught-unique = False;
+    try {
+        $pg.query("INSERT INTO {MIGRATIONS-TABLE} (filename) VALUES (\$1)", '20240101000000.users.migration.raku');
+        CATCH {
+            when DB::Pg::Error::FatalError {
+                $caught-unique = (.state eq '23505');
+            }
+        }
+    }
+    ok $caught-unique, 'duplicate filename violates unique primary key (23505)';
+};
+
+subtest 'applies pending ups in order, records them, and skips on re-run' => {
+    $pg.execute("DROP TABLE IF EXISTS {MIGRATIONS-TABLE}");
+    $pg.execute("DROP TABLE IF EXISTS mig_log");
+    $pg.execute("CREATE TABLE mig_log(seq serial PRIMARY KEY, name text)");
+
+    my $calls = 0;
+    my @steps = (
+        %(
+            filename => '20240102000000.beta.migration.raku',
+            up       => sub ($db) {
+                $calls++;
+                $db.query("INSERT INTO mig_log(name) VALUES(\$1)", 'beta');
+            },
+        ),
+        %(
+            filename => '20240101000000.alpha.migration.raku',
+            up       => sub ($db) {
+                $calls++;
+                $db.query("INSERT INTO mig_log(name) VALUES(\$1)", 'alpha');
+            },
+        ),
+    );
+
+    my @first  = apply-migrations($pg, @steps);
+    my @second = apply-migrations($pg, @steps);
+    my @log    = $pg.query("SELECT name FROM mig_log ORDER BY seq").hashes.map(*<name>);
+
+    is-deeply @first.Array, ['20240102000000.beta.migration.raku', '20240101000000.alpha.migration.raku'];
+    is-deeply @second.Array, [];
+    is $calls, 2;
+    is-deeply @log.Array, ['beta', 'alpha'];
+    is-deeply applied-migration-filenames($pg).Array, [
+        '20240101000000.alpha.migration.raku',
+        '20240102000000.beta.migration.raku',
+    ];
+};
+
+subtest 'does not record a failed up and does not run later files' => {
+    $pg.execute("DROP TABLE IF EXISTS {MIGRATIONS-TABLE}");
+    $pg.execute("DROP TABLE IF EXISTS mig_log");
+    $pg.execute("CREATE TABLE mig_log(name text)");
+
+    my Str @calls;
+    throws-like {
+        apply-migrations($pg, [
+            %(
+                filename => '1.ok.migration.raku',
+                up       => sub ($db) {
+                    @calls.push('ok');
+                    $db.query("INSERT INTO mig_log(name) VALUES(\$1)", 'ok');
+                },
+            ),
+            %(
+                filename => '2.bad.migration.raku',
+                up       => sub ($db) {
+                    @calls.push('bad');
+                    $db.query("INSERT INTO mig_log(name) VALUES(\$1)", 'bad');
+                    die 'boom';
+                },
+            ),
+            %(
+                filename => '3.later.migration.raku',
+                up       => sub ($db) {
+                    @calls.push('later');
+                },
+            ),
+        ]);
+    }, Exception, message => /boom/;
+
+    is-deeply @calls.Array, ['ok', 'bad'];
+    is-deeply applied-migration-filenames($pg).Array, ['1.ok.migration.raku'];
+    my @rows = $pg.query("SELECT name FROM mig_log").hashes.map(*<name>);
+    is-deeply @rows.Array, ['ok'], 'failed migration rolled back transactionally';
+};
+
+subtest 'runs discovered .migration.raku and .migration.sql files in filename order' => {
+    $pg.execute("DROP TABLE IF EXISTS {MIGRATIONS-TABLE}");
+    $pg.execute("DROP TABLE IF EXISTS mig_probe");
+
+    my $root = make-temp-dir();
+    LEAVE { rm-rf($root) }
+
+    write-text($root, '20240101000000.alpha.migration.sql', q:to/SQL/);
+        CREATE TABLE mig_probe(name text);
+        INSERT INTO mig_probe(name) VALUES('alpha');
+        SQL
+
+    write-text($root, 'nested/20240102000000.beta.migration.raku', q:to/RAKU/);
+        sub up($db) {
+            $db.query("INSERT INTO mig_probe(name) VALUES('beta')");
+        }
+        RAKU
+
+    my %first  = run-migrations($pg, $root.Str);
+    my %second = run-migrations($pg, $root.Str);
+    my @rows   = $pg.query("SELECT name FROM mig_probe ORDER BY name").hashes.map(*<name>);
+
+    is-deeply %first<applied>.Array, ['20240101000000.alpha.migration.sql', '20240102000000.beta.migration.raku'];
+    is-deeply %second<applied>.Array, [];
+    is-deeply @rows.Array, ['alpha', 'beta'];
+};
