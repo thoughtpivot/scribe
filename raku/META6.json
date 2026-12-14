@@ -1,0 +1,49 @@
+{
+    "raku": "6.d",
+    "name": "Scribe",
+    "api": "1",
+    "auth": "zef:thoughtpivot",
+    "version": "1.3.0",
+    "description": "Native Raku runtime for Scribe (scribe-raku): schema-driven Postgres data component server with Redis schema cache, migrations, Time Machine history, relationships, and SQL queries.",
+    "authors": [
+        "ThoughtPivot"
+    ],
+    "license": "Apache-2.0",
+    "depends": [
+        "Cro::HTTP",
+        "DB::Pg",
+        "Redis",
+        "JSON::Fast"
+    ],
+    "test-depends": [
+        "Test"
+    ],
+    "provides": {
+        "Scribe": "lib/Scribe.rakumod",
+        "Scribe::Config": "lib/Scribe/Config.rakumod",
+        "Scribe::Core": "lib/Scribe/Core.rakumod",
+        "Scribe::DiffMatchPatch": "lib/Scribe/DiffMatchPatch.rakumod",
+        "Scribe::Migrations": "lib/Scribe/Migrations.rakumod",
+        "Scribe::Pluralize": "lib/Scribe/Pluralize.rakumod",
+        "Scribe::QueryString": "lib/Scribe/QueryString.rakumod",
+        "Scribe::RedisCache": "lib/Scribe/RedisCache.rakumod",
+        "Scribe::SchemaDiscovery": "lib/Scribe/SchemaDiscovery.rakumod",
+        "Scribe::SchemaValidator": "lib/Scribe/SchemaValidator.rakumod",
+        "Scribe::Server": "lib/Scribe/Server.rakumod"
+    },
+    "resources": [
+        "default.table.schema.json"
+    ],
+    "tags": [
+        "scribe",
+        "cro",
+        "postgres",
+        "redis",
+        "json-schema",
+        "rest"
+    ],
+    "source-url": "https://github.com/thoughtpivot/scribe.git",
+    "support": {
+        "source": "https://github.com/thoughtpivot/scribe.git"
+    }
+}

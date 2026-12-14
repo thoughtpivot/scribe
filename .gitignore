@@ -18,3 +18,4 @@ logs
 cache
 dist
 dist-test
+.precomp/
