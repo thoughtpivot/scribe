@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.6.0](https://github.com/thoughtpivot/scribe/compare/v1.5.0...v1.6.0) (2027-01-01)
+
+### Features
+
+* implement schema apply command for components ([#90](https://github.com/thoughtpivot/scribe/issues/90)) ([e15f3d5](https://github.com/thoughtpivot/scribe/commit/e15f3d525f32c576ac59939c253f777f343b989e))
+
 ## [1.5.0](https://github.com/thoughtpivot/scribe/compare/v1.4.0...v1.5.0) (2027-01-01)
 
 ### Features
