@@ -352,22 +352,28 @@ Scribe warns and skips an index whose name is over 63 bytes, because Postgres wo
 ### Limits
 
 -   A write never fails because of an index. If a build fails, Scribe logs a warning that names the index and the write goes on.
--   Each build runs in its own transaction with a 5 second `statement_timeout`. On a timeout Scribe logs a warning and skips the remaining indexes on that table until the process restarts, so writes don't pay 5 seconds again.
--   Scribe never drops an index. An index the schema no longer declares stays, with no warning. Drop it yourself with `DROP INDEX`.
+-   Each build runs in its own transaction with a 5 second `statement_timeout`. On a timeout Scribe logs a warning and skips the remaining indexes on that table until the process restarts, so writes don't pay 5 seconds again. [Schema apply](#schema-apply) builds the same indexes with no time limit.
+-   Scribe never drops a valid index. An index the schema no longer declares stays, with no warning. Drop it yourself with `DROP INDEX`. The only index Scribe drops is an invalid one under a name schema apply is building.
 -   A `btree` rejects a write once one entry passes about 2.7 kB. Don't flag long text columns.
 -   Two workers that build the same index at the same moment can log one harmless "already exists" warning.
 -   A table dropped outside Scribe's drop route keeps a stale record in the process. Its indexes come back after a restart.
 
 ### Large tables
 
-A build on a big table can pass the 5 second limit and Scribe will skip it. Build it without blocking writes instead, with the name Scribe generates, through `psql` or as one statement per `POST /sql` request:
+A build on a big table can pass the 5 second limit and Scribe will skip it. Run [schema apply](#schema-apply) for the component instead. It builds every declared index without blocking writes and with no time limit:
+
+```bash
+scribe component Widget schema apply
+```
+
+To build one index by hand, use the name Scribe generates, through `psql` or as one statement per `POST /sql` request:
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS widget_data_owner_name_btree_idx ON widget USING btree ((data->'owner'->>'name'));
 CREATE INDEX CONCURRENTLY IF NOT EXISTS widget_data_tags_gin_idx ON widget USING gin ((data->'tags') jsonb_path_ops);
 ```
 
-Scribe finds the index under that name and skips it. A failed concurrent build leaves an invalid index behind. Drop it before you retry.
+Scribe finds the index under that name and skips it. A failed concurrent build leaves an invalid index behind. Drop it before you retry by hand. Schema apply drops it for you.
 
 ### History index
 
@@ -375,10 +381,54 @@ Every history table has one row per record, and Scribe finds that row by `foreig
 
 The name is `<table>_history_foreignkey_idx`, lower-cased. For example `widget_history_foreignkey_idx`. The 5 second limit counts per table, so a timeout on the history table doesn't stop the declared indexes on the component table, and the other way round.
 
-Upgrading an existing install builds the index on the first write after the restart. On a large history table that build can pass 5 seconds, and the first write in each worker waits that long after every restart until someone builds the index by hand. Build it before you upgrade, without blocking writes:
+Upgrading an existing install builds the index on the first write after the restart. On a large history table that build can pass 5 seconds, and the first write in each worker waits that long after every restart until someone builds the index. After you install the new version and before you restart the servers, run [schema apply](#schema-apply) for each component. It builds the index without blocking writes, and it works on the default schema too:
+
+```bash
+scribe component Widget schema apply
+```
+
+Or build it by hand:
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS widget_history_foreignkey_idx ON widget_history USING btree (foreignKey);
+```
+
+### Schema apply
+
+Schema apply creates what a component's schema asks for without waiting for a write. Both binaries have it:
+
+```bash
+scribe component Widget schema apply
+scribe-bun component Widget/Part schema apply
+```
+
+It takes the same options and environment variables as the server, and it finds the schema the way a write does: schema file, then Redis, then the schema server. `Widget/Part` uses the table `Widget_Part`, as the write route does. A name with anything other than letters, digits, `_` and one `/` is rejected before any SQL runs. The command never creates the database. A missing database fails the run.
+
+It works in this order:
+
+1. It creates the component table and the history table if they are missing, then adds missing columns. These are the statements the first write runs. If one fails, the command stops.
+2. It reads from the catalog which of the wanted indexes exist and whether they are valid. An invalid index under a wanted name is logged and dropped with `DROP INDEX CONCURRENTLY`.
+3. It builds each declared index and the history index with `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, one at a time, with no statement timeout. Writes keep going while an index builds. A valid index is skipped. A build that fails is logged, the invalid index it left is dropped, and the command moves on to the next index.
+
+It prints one line per step, with errors and warnings on stderr. A skipped flag prints the same warning the server logs. The exit code is 0 only when every wanted index exists and is valid. A run that finds everything in place builds nothing and exits 0, so the command is safe in a deploy script.
+
+When the lookup ends at the built-in default schema, no schema was found, and the command creates no table. If the component table exists, it builds the history index and nothing else. If it doesn't, the command exits 1. With `--require-schema`, a failed lookup prints the error and exits 1. A schema server that answers for every name makes every name count as found, so on that install a typo creates two empty tables, as a write would.
+
+The command never changes or drops a table, a column or a valid index. An invalid index under any other name stays, including one you made by hand.
+
+Before you run it:
+
+-   Run the command before you restart the servers. Running servers read schema files at start, so they need a restart to see a new flag. A server that already knows the flag starts its own 5 second build on the first write. If that collides with the command's build, the server waits out its limit and skips that table until restart.
+-   Don't run a hand-written concurrent build on the same component while the command runs.
+-   If a run is killed and you then remove the flag, the invalid index it left has a name the command no longer builds. Drop it by hand with `DROP INDEX CONCURRENTLY`.
+-   A `btree` entry over about 2.7 kB, or a `gin` flag on a top-level `array` or `boolean` property, which gets no column, fails its build. The command exits 1 on every run until the flag or the data changes.
+
+Only one run per component goes at a time. The command holds a Postgres advisory lock for the whole run, keyed on `hashtext('scribe schema apply <table>')` with the table lower-cased, for example `hashtext('scribe schema apply widget_part')`. A second run for the same component prints `another schema apply run for Widget is in progress` and exits 1 without running DDL. Runs on different components don't wait for each other. A killed run releases the lock when its connection closes. To find the session that holds it:
+
+```sql
+SELECT pid FROM pg_locks
+WHERE locktype = 'advisory' AND objsubid = 1
+  AND ((classid::bigint << 32) | objid::bigint) = hashtext('scribe schema apply widget');
 ```
 
 ## Features
