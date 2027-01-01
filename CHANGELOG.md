@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.0](https://github.com/thoughtpivot/scribe/compare/v1.3.0...v1.4.0) (2027-01-01)
+
+### Features
+
+* introduce index declaration in component schema ([#87](https://github.com/thoughtpivot/scribe/issues/87)) ([3b941f2](https://github.com/thoughtpivot/scribe/commit/3b941f213d5ba51cec1e3527abc052b528341fbf))
+
 ## [1.3.0](https://github.com/thoughtpivot/scribe/compare/v1.2.0...v1.3.0) (2026-10-13)
 
 ### Features
