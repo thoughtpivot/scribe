@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/thoughtpivot/scribe/compare/v1.4.0...v1.5.0) (2027-01-01)
+
+### Features
+
+* add history index on foreignKey for component schemas ([#88](https://github.com/thoughtpivot/scribe/issues/88)) ([dfeb59d](https://github.com/thoughtpivot/scribe/commit/dfeb59dfa67a792cdaf82cf2554da0e5dcaa24a3))
+* implement reference lookups and enhance documentation ([#89](https://github.com/thoughtpivot/scribe/issues/89)) ([9d4bd73](https://github.com/thoughtpivot/scribe/commit/9d4bd73026ac43b2a842b0309776c99b119d7c83))
+
 ## [1.4.0](https://github.com/thoughtpivot/scribe/compare/v1.3.0...v1.4.0) (2027-01-01)
 
 ### Features
