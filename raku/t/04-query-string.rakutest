@@ -1,0 +1,33 @@
+use v6.d;
+use Test;
+use Scribe::QueryString;
+
+plan 7;
+
+is-deeply parse-query-string(''), {}, 'empty query';
+is-deeply parse-query-string('?groupBy=data.category'), { groupBy => 'data.category' }, 'simple key=val with leading ?';
+
+is-deeply
+    parse-query-string('filter[created_by][0]=2'),
+    { filter => { created_by => ['2'] } },
+    'nested filter array';
+
+is-deeply
+    parse-query-string('filter2[id][0]=is%20one%20of&filter2[id][1][0]=1'),
+    { filter2 => { id => ['is one of', ['1']] } },
+    'filter2 is one of with percent encoding';
+
+is-deeply
+    parse-query-string('filter2[data.something][0]=is%20one%20of&filter2[data.something][1]=somethingstring'),
+    { filter2 => { 'data.something' => ['is one of', 'somethingstring'] } },
+    'filter2 nested dot key';
+
+is-deeply
+    parse-query-string('filter2[data.ids][0]=contains&filter2[data.ids][1][0]=3'),
+    { filter2 => { 'data.ids' => ['contains', ['3']] } },
+    'filter2 contains';
+
+is-deeply
+    parse-query-string('a=hello+world&b=%7B%22k%22%3A1%7D'),
+    { a => 'hello world', b => '{"k":1}' },
+    'plus to space and JSON percent decoding';

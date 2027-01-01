@@ -1,0 +1,55 @@
+use v6.d;
+use Test;
+use JSON::Fast;
+use Scribe::DiffMatchPatch;
+
+plan 5;
+
+subtest 'round-trips a JSON record update' => {
+    my $before = '{"id":1,"data":{"something":"a"}}';
+    my $after  = '{"id":1,"data":{"something":"b"}}';
+    my $text   = patch-to-text(patch-make($before, $after));
+    my ($patched, $results) = patch-apply(patch-from-text($text), $before);
+    is $patched, $after, 'forward patch produces target';
+    ok $results.all, 'all patches succeeded';
+};
+
+subtest 'replays multi-version reverse history patches' => {
+    my $v1 = '{"id":1,"data":{"title":"first","count":1}}';
+    my $v2 = '{"id":1,"data":{"title":"second","count":2}}';
+    my $v3 = '{"id":1,"data":{"title":"third","count":3,"extra":"ok"}}';
+
+    my $p1 = patch-to-text(patch-make($v2, $v1));
+    my $p2 = patch-to-text(patch-make($v3, $v2));
+
+    my ($back-to-v2, $) = patch-apply(patch-from-text($p2), $v3);
+    is $back-to-v2, $v2, 'v3 -> v2';
+
+    my ($back-to-v1, $) = patch-apply(patch-from-text($p1), $back-to-v2);
+    is $back-to-v1, $v1, 'v2 -> v1';
+};
+
+subtest 'handles initial creation diff to empty string' => {
+    my $v1 = '{"id":1,"data":{"hello":"world"}}';
+    my $text = patch-to-text(patch-make($v1, ''));
+    my ($empty, $) = patch-apply(patch-from-text($text), $v1);
+    is $empty, '', 'diff to empty string round-trips';
+};
+
+subtest 'handles percent signs, unicode, and newlines' => {
+    my $a = '{"text":"100% café\nline2"}';
+    my $b = '{"text":"200% résumé\nline3"}';
+    my $text = patch-to-text(patch-make($a, $b));
+    my ($patched, $) = patch-apply(patch-from-text($text), $a);
+    is $patched, $b, 'special chars and UTF-8 round-trip cleanly';
+};
+
+subtest 'applies standard JS diff-match-patch generated patch text' => {
+    # Exact output of JS diff_match_patch:
+    # dmp.patch_toText(dmp.patch_make('{"id":1,"data":{"something":"b"}}', '{"id":1,"data":{"something":"a"}}'))
+    my $js-patch = "@@ -26,8 +26,8 @@\n g%22:%22\n-b\n+a\n %22%7D%7D\n";
+    my $current  = '{"id":1,"data":{"something":"b"}}';
+    my ($reverted, $results) = patch-apply(patch-from-text($js-patch), $current);
+    is $reverted, '{"id":1,"data":{"something":"a"}}', 'applies JS DMP patch identically';
+    ok $results.all, 'JS patch succeeded';
+};

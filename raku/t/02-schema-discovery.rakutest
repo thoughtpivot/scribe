@@ -1,0 +1,164 @@
+use v6.d;
+use Test;
+use JSON::Fast;
+use Scribe::SchemaDiscovery;
+
+plan 11;
+
+sub make-temp-dir(--> IO::Path) {
+    my $dir = $*TMPDIR.add("scribe-schema-test-{$*PID}-{1000000.rand.Int}");
+    $dir.mkdir;
+    return $dir;
+}
+
+sub rm-rf(IO::Path $p) {
+    return unless $p.e;
+    if $p.d {
+        for $p.dir -> $child {
+            rm-rf($child);
+        }
+        $p.rmdir;
+    } else {
+        $p.unlink;
+    }
+}
+
+sub write-text(IO::Path $root, Str $rel, Str $contents) {
+    my $abs = $root.add($rel);
+    $abs.parent.mkdir;
+    $abs.spurt($contents);
+}
+
+sub write-json(IO::Path $root, Str $rel, $obj) {
+    write-text($root, $rel, to-json($obj, :!pretty));
+}
+
+subtest 'normalize-exclude-paths splits commas and drops blanks' => {
+    is-deeply normalize-exclude-paths(Nil).Array, [];
+    is-deeply normalize-exclude-paths('').Array, [];
+    is-deeply normalize-exclude-paths(' vendor , tmp ').Array, ['vendor', 'tmp'];
+    is-deeply normalize-exclude-paths(['a, b', '  ', 'c']).Array, ['a', 'b', 'c'];
+};
+
+subtest 'dedupe-strings keeps first occurrence' => {
+    is-deeply dedupe-strings(['vendor', 'tmp', 'vendor']).Array, ['vendor', 'tmp'];
+};
+
+subtest 'merge-exclude-paths keeps CLI ahead of env and drops duplicates' => {
+    is-deeply merge-exclude-paths(['vendor', 'generated'], 'vendor, tmp').Array, ['vendor', 'generated', 'tmp'];
+    is-deeply merge-exclude-paths(Nil, Nil).Array, [];
+};
+
+subtest 'configured-exclude-paths reads SCRIBE_EXCLUDE_PATHS when env omitted' => {
+    my $prev = %*ENV<SCRIBE_EXCLUDE_PATHS>;
+    %*ENV<SCRIBE_EXCLUDE_PATHS> = ' vendor , tmp ';
+    LEAVE {
+        if $prev.defined { %*ENV<SCRIBE_EXCLUDE_PATHS> = $prev }
+        else { %*ENV<SCRIBE_EXCLUDE_PATHS>:delete }
+    }
+    is-deeply configured-exclude-paths(['generated']).Array, ['generated', 'vendor', 'tmp'];
+};
+
+subtest 'resolve-app-home prefers CLI, then env, then cwd' => {
+    is resolve-app-home('/tmp/scribe-app', '/tmp/from-env'), '/tmp/scribe-app'.IO.cleanup.absolute;
+    is resolve-app-home('  ', '/tmp/from-env'), '/tmp/from-env'.IO.cleanup.absolute;
+    is resolve-app-home(Nil, Nil), '.'.IO.cleanup.absolute;
+    is resolve-app-home('.', '/tmp/from-env'), '.'.IO.cleanup.absolute;
+};
+
+subtest 'schema-discovery-ignore-patterns globs dirs inside app_home' => {
+    my $root = $*TMPDIR.add('scribe-app').cleanup.absolute;
+    is-deeply schema-discovery-ignore-patterns($root, [' vendor ', 'nested/gen']).Array, ['vendor/**', 'nested/gen/**'];
+    is-deeply schema-discovery-ignore-patterns($root, [$root.IO.add('vendor').Str]).Array, ['vendor/**'];
+    is-deeply schema-discovery-ignore-patterns($root, ['..foo']).Array, ['..foo/**'];
+};
+
+subtest 'blank, dot, and app root do not ignore all schema files' => {
+    my $root = $*TMPDIR.add('scribe-app').cleanup.absolute;
+    my @warnings;
+    my @patterns = schema-discovery-ignore-patterns($root, ['', '.', $root], :warn-fn({ @warnings.push($_) }));
+    is-deeply @patterns.Array, [];
+    ok @warnings.elems >= 2, 'emitted warnings';
+    like @warnings.join("\n"), /'would ignore all of app_home'/;
+};
+
+subtest 'schema-discovery-ignore-patterns skips paths outside app_home' => {
+    my $root = $*TMPDIR.add('scribe-app').cleanup.absolute;
+    my $outside = '../outside';
+    my $abs = $root.IO.parent.add('abs').cleanup.absolute;
+    my $parent = '..';
+    my @warnings;
+    my @patterns = schema-discovery-ignore-patterns($root, [$outside, $abs, $parent], :warn-fn({ @warnings.push($_) }));
+    is-deeply @patterns.Array, [];
+    is @warnings.elems, 3;
+    like @warnings[0], /'outside app_home'/;
+    ok @warnings[0].contains($outside);
+    like @warnings[1], /'outside app_home'/;
+    ok @warnings[1].contains($abs);
+    like @warnings[2], /'outside app_home'/;
+    ok @warnings[2].ends-with(': ..');
+};
+
+subtest 'derives component keys from paths including subcomponents' => {
+    my @cases = (
+        ['components/Users/Users.schema.json', 'Users'],
+        ['components/Users/Profile/Profile.schema.json', 'Users/Profile'],
+        ['components/Users/Profile.schema.json', 'Users/Profile'],
+        ['components/Products/Inventory/Inventory.schema.json', 'Products/Inventory'],
+        ['components/Users.schema.json', 'Users'],
+        ['./components/Users/Users.schema.json', 'Users'],
+        ['apps/web/components/Users/Profile/Profile.schema.json', 'Users/Profile'],
+        ['Users/Users.schema.json', 'Users'],
+        ['Users/Profile/Profile.schema.json', 'Users/Profile'],
+        ['legacy/Users/Users.schema.json', 'legacy/Users'],
+        ['components\\Users\\Profile\\Profile.schema.json', 'Users/Profile'],
+        ['components.schema.json', ''],
+        ['notes.json', ''],
+    );
+    for @cases -> ($file, $expected) {
+        is component-key-from-schema-path($file), $expected, $file;
+    }
+};
+
+subtest 'discovers schema files and skips excludes, node_modules, and unreadable files' => {
+    my $root = make-temp-dir();
+    LEAVE { rm-rf($root) }
+
+    write-json($root, 'components/Users/Users.schema.json', { title => 'Users' });
+    write-json($root, 'components/Users/Profile/Profile.schema.json', { title => 'Profile' });
+    write-json($root, 'components/Users.schema.json', { title => 'duplicate-file' });
+    write-json($root, 'components/Hidden/Hidden.schema.json', { title => 'Hidden' });
+    write-json($root, 'node_modules/pkg/Vendor.schema.json', { title => 'Vendor' });
+    write-json($root, '.git/secret/Secret.schema.json', { title => 'Secret' });
+    write-text($root, 'components/Broken/Broken.schema.json', '{');
+    write-text($root, 'components/List/List.schema.json', '[1, 2]');
+
+    my @warnings;
+    my %found = discover-component-schemas(
+        $root.Str,
+        ['components/Hidden'],
+        :warn-fn({ @warnings.push($_) }),
+        :log-fn(-> $ {}),
+    );
+
+    is %found<Users><title>, 'duplicate-file', 'keeps shallow file first';
+    is %found{'Users/Profile'}<title>, 'Profile', 'discovers subcomponent';
+    nok %found<Hidden>:exists, 'skips excluded dir';
+    nok %found{'node_modules/pkg/Vendor'}:exists, 'skips node_modules';
+    nok %found<Broken>:exists, 'skips invalid JSON';
+    nok %found<List>:exists, 'skips non-object JSON';
+    nok %found{'.git/secret/Secret'}:exists, 'skips .git';
+
+    my $w = @warnings.join("\n");
+    like $w, /'duplicate component schema for Users'/;
+    like $w, /'unreadable schema'/;
+    like $w, /'not a JSON object'/;
+};
+
+subtest 'warns and returns nothing when app_home is missing' => {
+    my $missing = $*TMPDIR.add("scribe-missing-app-home-{$*PID}").Str;
+    my @warnings;
+    my %found = discover-component-schemas($missing, (), :warn-fn({ @warnings.push($_) }), :log-fn(-> $ {}));
+    is %found.elems, 0;
+    like @warnings.join("\n"), /'not a directory'/;
+};
