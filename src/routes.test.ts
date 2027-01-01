@@ -416,6 +416,17 @@ describe(`Scribe routes (${transport})`, { concurrency: false }, () => {
                     sku: { type: "string" }
                 }
             })
+            writeSchema(appHome, "components/Team/Team.schema.json", {
+                type: "object",
+                additionalProperties: false,
+                required: ["data"],
+                properties: {
+                    data: {
+                        type: "object",
+                        properties: { users: { "x-scribe-index": "gin" } }
+                    }
+                }
+            })
             writeSchema(appHome, "components/Hidden/Hidden.schema.json", {
                 type: "object",
                 additionalProperties: false,
@@ -440,6 +451,7 @@ describe(`Scribe routes (${transport})`, { concurrency: false }, () => {
             argv.requireSchema = false
             await boot()
             await call("DELETE", "/Widget")
+            await call("DELETE", "/Team")
         })
 
         after(async () => {
@@ -501,10 +513,89 @@ describe(`Scribe routes (${transport})`, { concurrency: false }, () => {
             const nameOwner = `data${jsonPath(["owner", "name"], true)}`
             const tags = `data${jsonPath(["tags"], false)}`
 
-            const [namePlan, tagPlan] = await plans([`${nameOwner} IN ('Ada')`, `${tags} @> '["x"]'`])
+            const [namePlan, tagPlan] = await plans([
+                `SELECT * FROM widget WHERE ${nameOwner} IN ('Ada')`,
+                `SELECT * FROM widget WHERE ${tags} @> '["x"]'`
+            ])
 
             assert.match(namePlan, /widget_data_owner_name_btree_idx/)
             assert.match(tagPlan, /widget_data_tags_gin_idx/)
+        })
+
+        describe("reference lookups", () => {
+            const ids: Record<string, number> = {}
+
+            before(async () => {
+                const records: Record<string, unknown> = {
+                    number: { users: [5, 7] },
+                    string: { users: ["5"] },
+                    twice: { users: [5, 5, "5"] },
+                    object: { users: { id: 5 } },
+                    scalar: { users: 5 },
+                    other: { users: [6] },
+                    nested: { meta: { notes: [5] } },
+                    word: { users: ["abc"] }
+                }
+
+                for (const [name, data] of Object.entries(records)) {
+                    const res = await call("POST", "/Team", { data })
+
+                    assert.equal(res.status, 200)
+                    ids[name] = (res.json as Array<{ id: number }>)[0].id
+                }
+            })
+
+            it("matches ids stored as numbers and as strings, each record once", async () => {
+                const res = await call("GET", "/user/5?referenceComponent=Team")
+                const rows = res.json as Array<Record<string, unknown>>
+
+                assert.equal(res.status, 200)
+                assert.deepStrictEqual(
+                    rows.map((r) => r.id),
+                    [ids.number, ids.string, ids.twice]
+                )
+                assert.ok(rows.every((r) => !("value" in r)))
+                assert.deepStrictEqual(Object.keys(rows[0]).sort(), ["data", "id"])
+            })
+
+            it("does not match a scalar or an object at the reference path", async () => {
+                const res = await call("GET", "/user/5?referenceComponent=Team")
+                const found = (res.json as Array<{ id: number }>).map((r) => r.id)
+
+                assert.equal(res.status, 200)
+                assert.ok(!found.includes(ids.object))
+                assert.ok(!found.includes(ids.scalar))
+            })
+
+            it("reads a dotted referencePath", async () => {
+                const res = await call("GET", "/user/5?referenceComponent=Team&referencePath=meta.notes")
+
+                assert.equal(res.status, 200)
+                assert.deepStrictEqual(
+                    (res.json as Array<{ id: number }>).map((r) => r.id),
+                    [ids.nested]
+                )
+            })
+
+            it("answers a non-numeric id with its string matches and treats it as a value, not SQL", async () => {
+                const word = await call("GET", "/user/abc?referenceComponent=Team")
+                const injected = await call("GET", `/user/${encodeURIComponent("x' OR '1'='1")}?referenceComponent=Team`)
+
+                assert.equal(word.status, 200)
+                assert.deepStrictEqual(
+                    (word.json as Array<{ id: number }>).map((r) => r.id),
+                    [ids.word]
+                )
+                assert.equal(injected.status, 200)
+                assert.deepStrictEqual(injected.json, [])
+            })
+
+            it("serves the lookup from the nested gin index", async () => {
+                const { referenceLookupQuery } = await import("./core.js")
+                const [plan] = await plans([referenceLookupQuery("team", "users", "5")])
+
+                assert.match(plan, /team_data_users_gin_idx/)
+            })
         })
 
         it("uses a discovered subcomponent schema", async () => {
@@ -602,11 +693,11 @@ async function widgetIndexes(): Promise<string[]> {
 }
 
 /**
- * Query plans for Widget `WHERE` clauses with sequential scans off, because the fixture table is too small for the planner to pick an index.
+ * Query plans with sequential scans off, because the fixture tables are too small for the planner to pick an index.
  *
- * @param wheres
+ * @param queries
  */
-async function plans(wheres: string[]): Promise<string[]> {
+async function plans(queries: string[]): Promise<string[]> {
     const db = pgPromise({ noWarnings: true })({
         host: process.env.SCRIBE_APP_DB_HOST,
         port: Number(process.env.SCRIBE_APP_DB_PORT),
@@ -620,8 +711,8 @@ async function plans(wheres: string[]): Promise<string[]> {
             await t.none("SET LOCAL enable_seqscan = off")
             const out: string[] = []
 
-            for (const where of wheres) {
-                const rows = await t.any<Record<string, string>>(`EXPLAIN SELECT * FROM widget WHERE ${where}`)
+            for (const query of queries) {
+                const rows = await t.any<Record<string, string>>(`EXPLAIN ${query}`)
                 out.push(rows.map((r) => r["QUERY PLAN"]).join("\n"))
             }
 

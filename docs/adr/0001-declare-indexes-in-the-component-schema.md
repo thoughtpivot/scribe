@@ -21,6 +21,7 @@ A property in the component schema carries `"x-scribe-index"`, set to `"gin"` or
 - Each build runs in its own transaction with a 5 second `statement_timeout`. A timeout skips the remaining indexes on that table until the process restarts. Any other failure logs a warning. The step never fails a write.
 - A memo per component table holds what the step last ran. A warm write runs no extra statements, and a changed schema runs the step again. Dropping a component through Scribe clears its memo.
 - Every history table gets a plain B-tree on `foreignKey`, named `<table>_history_foreignkey_idx`, with no flag. It goes through the same step and is part of the memo. It is not unique, because a history table may already hold two rows for one record. The 5 second guard counts per table.
+- A reference lookup is a containment check on the reference path, with the id matched as a string and, when it is all digits, as a number. It uses the same path builder, so a nested `gin` flag on the reference path serves it, for example `team_data_users_gin_idx`. Without the flag it scans the table. A top-level `gin` on `data` does not serve it.
 - There is no startup scan and no catalog query.
 - Large tables are indexed by hand with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` under the generated name. Scribe then skips the index.
 
