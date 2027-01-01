@@ -98,3 +98,7 @@ fez upload
 - **AWS RDS IAM signing (`--use-iam-connection`)**: Enables Postgres SSL (`sslmode=require`), but does not currently bundle an AWS SDK SigV4 RDS token signer; supply a pre-generated token via `SCRIBE_APP_DB_PASS` or connect with standard Postgres credentials/SSL.
 - **Health endpoint**: Like `scribe-bun`, `scribe-raku` exposes `GET /healthz` returning `200` when both Postgres and Redis respond and `503` otherwise.
 - **Conflict responses on relationship queries**: Rejecting mutually exclusive `parents` + `children` or `parents`/`children` + `referenceComponent` returns HTTP `400` cleanly without crashing a worker (matching `scribe-bun`).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
