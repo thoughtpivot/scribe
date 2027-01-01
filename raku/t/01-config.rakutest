@@ -1,0 +1,141 @@
+use v6.d;
+use Test;
+use Scribe::Config;
+
+plan 14;
+
+subtest 'defaults when env and args are empty' => {
+    my $cfg = Scribe::Config.from-env-and-args([], :env({}), :!dotenv);
+    is $cfg.name, 'localhost', 'default name';
+    is $cfg.mode, 'development', 'default mode';
+    is $cfg.port, 1337, 'default port';
+    is $cfg.db-host, 'localhost', 'default db-host';
+    is $cfg.db-port, 5432, 'default db-port';
+    is $cfg.db-name, 'scribe', 'default db-name';
+    is $cfg.redis-host, '127.0.0.1', 'default redis-host';
+    is $cfg.redis-port, 6379, 'default redis-port';
+    is $cfg.redis-schema-db, 1, 'default redis-schema-db';
+    is $cfg.redis-reconnect-timeout, 5000, 'default redis-reconnect-timeout';
+    is $cfg.payload-limit, '50mb', 'default payload-limit';
+    is $cfg.app-home, '.', 'default app-home';
+    is $cfg.use-ssl, False, 'default use-ssl';
+    is $cfg.require-schema, False, 'default require-schema';
+    nok $cfg.schema-base-url.defined, 'default schema-base-url unset';
+};
+
+subtest 'HOSTNAME and NODE_ENV fallbacks' => {
+    my $cfg = Scribe::Config.from-env-and-args([], :env({ HOSTNAME => 'web-1', NODE_ENV => 'production' }), :!dotenv);
+    is $cfg.name, 'web-1', 'name from HOSTNAME';
+    is $cfg.mode, 'production', 'mode from NODE_ENV';
+};
+
+subtest 'SCRIBE_APP_* environment variables' => {
+    my %env = %(
+        SCRIBE_APP_NAME                    => 'my-scribe',
+        SCRIBE_APP_MODE                    => 'staging',
+        SCRIBE_APP_PORT                    => '4000',
+        SCRIBE_APP_DB_HOST                 => '10.0.0.5',
+        SCRIBE_APP_DB_PORT                 => '5433',
+        SCRIBE_APP_DB_USER                 => 'admin',
+        SCRIBE_APP_DB_PASS                 => 'secret',
+        SCRIBE_APP_DB_NAME                 => 'appdb',
+        SCRIBE_APP_USE_SSL                 => 'true',
+        SCRIBE_APP_REQUIRE_SCHEMA          => '1',
+        SCRIBE_APP_REDIS_HOST              => '10.0.0.6',
+        SCRIBE_APP_REDIS_PORT              => '6380',
+        SCRIBE_APP_REDIS_SCHEMA_DB         => '3',
+        SCRIBE_APP_REDIS_RECONNECT_TIMEOUT => '2500',
+        SCRIBE_APP_PAYLOAD_LIMIT           => '10mb',
+        SCRIBE_APP_SCHEMA_BASE_URL         => 'http://schemas.internal',
+        SCRIBE_APP_APP_HOME                => '/srv/app',
+    );
+    my $cfg = Scribe::Config.from-env-and-args([], :%env, :!dotenv);
+    is $cfg.name, 'my-scribe';
+    is $cfg.mode, 'staging';
+    is $cfg.port, 4000;
+    is $cfg.db-host, '10.0.0.5';
+    is $cfg.db-port, 5433;
+    is $cfg.db-user, 'admin';
+    is $cfg.db-pass, 'secret';
+    is $cfg.db-name, 'appdb';
+    is $cfg.use-ssl, True;
+    is $cfg.require-schema, True;
+    is $cfg.redis-host, '10.0.0.6';
+    is $cfg.redis-port, 6380;
+    is $cfg.redis-schema-db, 3;
+    is $cfg.redis-reconnect-timeout, 2500;
+    is $cfg.payload-limit, '10mb';
+    is $cfg.schema-base-url, 'http://schemas.internal';
+    is $cfg.app-home, '/srv/app';
+};
+
+subtest 'CLI flags override SCRIBE_APP_* (kebab, camel, snake, short)' => {
+    my %env = %(
+        SCRIBE_APP_DB_HOST => 'from-env',
+        SCRIBE_APP_PORT    => '9999',
+        SCRIBE_APP_USE_SSL => 'true',
+    );
+    my @args = <
+        -n cli-node -m test -h /tmp/home -p 8080
+        --dbHost 127.0.0.1 --db-port=5439 --db_name cli_db
+        --no-use-ssl --requireSchema
+        --app_home /tmp/app
+        --schemaBaseUrl=http://127.0.0.1:9000
+    >;
+    my $cfg = Scribe::Config.from-env-and-args(@args, :%env, :!dotenv);
+    is $cfg.name, 'cli-node';
+    is $cfg.mode, 'test';
+    is $cfg.home, '/tmp/home';
+    is $cfg.port, 8080;
+    is $cfg.db-host, '127.0.0.1';
+    is $cfg.db-port, 5439;
+    is $cfg.db-name, 'cli_db';
+    is $cfg.use-ssl, False, '--no-use-ssl overrides env true';
+    is $cfg.require-schema, True, '--requireSchema enables boolean';
+    is $cfg.app-home, '/tmp/app';
+    is $cfg.schema-base-url, 'http://127.0.0.1:9000';
+};
+
+subtest 'exclude_paths combines CLI, SCRIBE_APP_EXCLUDE_PATHS, and SCRIBE_EXCLUDE_PATHS' => {
+    my $cfg1 = Scribe::Config.from-env-and-args(
+        ['--exclude_paths', 'vendor', '--exclude-paths', 'tmp,gen'],
+        :env({ SCRIBE_EXCLUDE_PATHS => 'tmp, legacy' }),
+        :!dotenv
+    );
+    is-deeply $cfg1.exclude-paths.Array, ['vendor', 'tmp', 'gen', 'legacy'], 'CLI first, deduped with SCRIBE_EXCLUDE_PATHS';
+
+    my $cfg2 = Scribe::Config.from-env-and-args(
+        [],
+        :env({ SCRIBE_APP_EXCLUDE_PATHS => 'a, b', SCRIBE_EXCLUDE_PATHS => 'b, c' }),
+        :!dotenv
+    );
+    is-deeply $cfg2.exclude-paths.Array, ['a', 'b', 'c'], 'SCRIBE_APP_EXCLUDE_PATHS merged with SCRIBE_EXCLUDE_PATHS';
+};
+
+subtest 'dotenv loading respects existing env values' => {
+    my $tmp = $*TMPDIR.add("scribe-dotenv-{$*PID}-{100000.rand.Int}");
+    $tmp.mkdir;
+    LEAVE { try { $tmp.add('.env').unlink }; try { $tmp.rmdir } }
+
+    $tmp.add('.env').spurt(q:to/ENV/);
+        # Comment line
+        SCRIBE_APP_DB_NAME="from_dotenv"
+        SCRIBE_APP_PORT=7777
+        export SCRIBE_APP_REDIS_HOST='10.1.2.3'
+        ENV
+
+    my %env = %( SCRIBE_APP_PORT => '8888' );
+    load-dotenv($tmp.add('.env'), :%env);
+    is %env<SCRIBE_APP_DB_NAME>, 'from_dotenv', 'loads quoted value';
+    is %env<SCRIBE_APP_PORT>, '8888', 'does not overwrite existing env';
+    is %env<SCRIBE_APP_REDIS_HOST>, '10.1.2.3', 'handles export and single quotes';
+};
+
+is payload-limit-bytes('50mb'), 50 * 1024 * 1024, 'payload-limit-bytes mb';
+is payload-limit-bytes('2kb'), 2048, 'payload-limit-bytes kb';
+is payload-limit-bytes('1gb'), 1024 * 1024 * 1024, 'payload-limit-bytes gb';
+is payload-limit-bytes('512b'), 512, 'payload-limit-bytes b';
+is payload-limit-bytes('1024'), 1024, 'payload-limit-bytes plain bytes';
+is payload-limit-bytes(4096), 4096, 'payload-limit-bytes Int';
+is payload-limit-bytes('invalid'), 50 * 1024 * 1024, 'payload-limit-bytes fallback';
+ok Scribe::Config.new.usage.contains('scribe-raku'), 'usage string mentions scribe-raku';
