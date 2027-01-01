@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.7.0](https://github.com/thoughtpivot/scribe/compare/v1.6.0...v1.7.0) (2027-01-01)
+
+### Features
+
+* **raku:** add scribe-raku runtime and conformance (THO-655) ([#92](https://github.com/thoughtpivot/scribe/issues/92)) ([a4052a8](https://github.com/thoughtpivot/scribe/commit/a4052a828589fa7674400cb302b65a4b65a98bb7))
+
 ## [1.6.0](https://github.com/thoughtpivot/scribe/compare/v1.5.0...v1.6.0) (2027-01-01)
 
 ### Features
