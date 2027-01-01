@@ -14,7 +14,7 @@ import yargs from "yargs"
 import { hideBin } from "yargs/helpers"
 
 import { getErrorMessage, isPgPromiseError } from "./errors.js"
-import { collectIndexSpecs, IndexableSchema, jsonPath } from "./indexes.js"
+import { collectIndexSpecs, historyIndexSpec, IndexableSchema, jsonPath } from "./indexes.js"
 import { appliedMigrationFilenames, ensureMigrationsTable, runMigrations } from "./migrations.js"
 import { configuredExcludePaths, discoverComponentSchemas, resolveAppHome } from "./schema-discovery.js"
 
@@ -596,7 +596,7 @@ export class ScribeCore {
             await this.db.query(createQuery)
             await this.db.query(createHistoryQuery)
             await this.db.query(ensureAllColumnsExistQuery)
-            await this.ensureDeclaredIndexes(component, schema)
+            await this.ensureIndexes(component, schema)
             const result = await this.db.query(insertQuery, queryData.dataArray)
             const resultString = JSON.stringify(result[0])
             const dmp = new diff_match_patch()
@@ -916,7 +916,7 @@ export class ScribeCore {
 
             const oldHistory = await this.getSingleHistoryRaw(component, id)
             await this.db.query(ensureAllColumnsExistQuery)
-            await this.ensureDeclaredIndexes(component, schema)
+            await this.ensureIndexes(component, schema)
             const result = await this.db.query(updateQuery, queryData.dataArray)
             const dmp = new diff_match_patch()
             const diff = dmp.patch_make(JSON.stringify(result[0]), JSON.stringify(oldVersion[0]))
@@ -978,15 +978,15 @@ export class ScribeCore {
     }
 
     /**
-     * Build the indexes a component schema declares with `x-scribe-index`.
-     * Runs once per process and component until the declared set changes. Never throws and never drops an index.
+     * Build the history index and the indexes a component schema declares with `x-scribe-index`.
+     * Runs once per process and component until the set changes. Never throws and never drops an index.
      *
      * @param component component table
      * @param schema component schema
      */
-    private async ensureDeclaredIndexes(component: string, schema: object): Promise<void> {
+    private async ensureIndexes(component: string, schema: object): Promise<void> {
         const warnings: string[] = []
-        const specs = collectIndexSpecs(component, schema as IndexableSchema, (message) => warnings.push(message))
+        const specs = [historyIndexSpec(component), ...collectIndexSpecs(component, schema as IndexableSchema, (message) => warnings.push(message))]
         // Warnings go in the signature so a bad flag logs once, not on every write.
         const signature = [...warnings, ...specs.map((spec) => spec.statement)].join("\n")
         const key = component.toLowerCase()
@@ -998,7 +998,10 @@ export class ScribeCore {
         warnings.forEach((message) => console.warn(message))
 
         for (const spec of specs) {
-            if (this.indexTimedOut.has(key)) return
+            // The guard counts per table, so a timeout on the history table leaves the component table's indexes alone.
+            const tableKey = spec.table.toLowerCase()
+
+            if (this.indexTimedOut.has(tableKey)) continue
 
             try {
                 await this.db.tx(async (t) => {
@@ -1007,9 +1010,9 @@ export class ScribeCore {
                 })
             } catch (err) {
                 if (isPgPromiseError(err) && err.code === "57014") {
-                    this.indexTimedOut.add(key)
+                    this.indexTimedOut.add(tableKey)
                     console.warn(
-                        `Scribe: building index ${spec.name} took over 5 seconds and was cancelled. Skipping the remaining indexes on ${component} until restart. See the Indexes section of the README to build it without blocking writes.`
+                        `Scribe: building index ${spec.name} took over 5 seconds and was cancelled. Skipping the remaining indexes on ${spec.table} until restart. See the Indexes section of the README to build it without blocking writes.`
                     )
                 } else {
                     console.warn(`Scribe: failed to build index ${spec.name}: ${getErrorMessage(err)}`)

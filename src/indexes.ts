@@ -32,6 +32,19 @@ export function jsonPath(keys: string[], endsInText: boolean): string {
 }
 
 /**
+ * The index on `foreignKey` in a component's history table. Every history lookup filters on that column.
+ * It is plain and not unique, so the build cannot fail on a record that has two history rows.
+ *
+ * @param table component table
+ */
+export function historyIndexSpec(table: string): IndexSpec {
+    const historyTable = `${table}_history`
+    const name = `${historyTable}_foreignkey_idx`.toLowerCase()
+
+    return { name, table: historyTable, statement: `CREATE INDEX IF NOT EXISTS ${name} ON ${historyTable} USING btree (foreignKey)` }
+}
+
+/**
  * Collect one index per valid `x-scribe-index` flag in a component schema.
  * Flags are read on top-level properties and on properties reached through `properties` only.
  *
